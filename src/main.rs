@@ -1,0 +1,35 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod app;
+fn main() {
+    let font = match rust_xmind::layout::Typography::load() {
+        Ok(f) => f,
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_title("RustXmind")
+                .set_description(e.to_string())
+                .show();
+            return;
+        }
+    };
+    let path = std::env::args_os()
+        .nth(1)
+        .filter(|s| !s.to_string_lossy().starts_with("--"))
+        .map(std::path::PathBuf::from);
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1360., 880.])
+            .with_min_inner_size([1200., 740.])
+            .with_title("RustXmind"),
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native(
+        "RustXmind",
+        options,
+        Box::new(move |cc| Box::new(app::MindApp::new(cc, font, path))),
+    ) {
+        rfd::MessageDialog::new()
+            .set_title("RustXmind 启动失败")
+            .set_description(format!("无法创建图形窗口：{e}\n请确认系统图形驱动可用。"))
+            .show();
+    }
+}

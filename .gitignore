@@ -1,0 +1,13 @@
+/target/
+/dist/
+/work/
+*.tmp
+
+# Generated Windows release artifacts (keep them out of source commits).
+/*.exe
+/*.zip
+/*.sha256
+
+# Local acceptance manifest may contain personal XMind filenames.
+/docs/verify-files.local.tsv
+/docs/界面预览.local.png
