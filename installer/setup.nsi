@@ -6,7 +6,7 @@ Unicode true
 !include "x64.nsh"
 !include "Sections.nsh"
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.6"
+  !define APP_VERSION "0.1.7"
 !endif
 !ifndef OUTPUT_FILE
   !define OUTPUT_FILE "..\..\RustXmind-${APP_VERSION}-Setup-x64.exe"

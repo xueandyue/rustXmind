@@ -342,12 +342,24 @@ impl State {
                 match ime {
                     winit::event::Ime::Enabled | winit::event::Ime::Disabled => (),
                     winit::event::Ime::Commit(text) => {
+                        // Some Windows IMEs commit text without sending a Preedit event.
+                        // Start an empty composition first so egui captures the current
+                        // cursor as the IME anchor instead of comparing against a stale one.
+                        if !self.input_method_editor_started {
+                            self.egui_input.events.push(egui::Event::CompositionStart);
+                            self.egui_input
+                                .events
+                                .push(egui::Event::CompositionUpdate(String::new()));
+                        }
                         self.input_method_editor_started = false;
                         self.egui_input
                             .events
                             .push(egui::Event::CompositionEnd(text.clone()));
                     }
-                    winit::event::Ime::Preedit(text, Some(_)) => {
+                    winit::event::Ime::Preedit(text, _) => {
+                        // Windows IMEs can omit the cursor position or initially send
+                        // an empty preedit. Still forward the update so egui records
+                        // the current cursor as the composition anchor.
                         if !self.input_method_editor_started {
                             self.input_method_editor_started = true;
                             self.egui_input.events.push(egui::Event::CompositionStart);
@@ -355,14 +367,6 @@ impl State {
                         self.egui_input
                             .events
                             .push(egui::Event::CompositionUpdate(text.clone()));
-                    }
-                    winit::event::Ime::Preedit(_, None) => {
-                        // Windows IMEs can start composition without a cursor position.
-                        // Mark it active so following updates and commits reach TextEdit.
-                        if !self.input_method_editor_started {
-                            self.input_method_editor_started = true;
-                            self.egui_input.events.push(egui::Event::CompositionStart);
-                        }
                     }
                 };
 
