@@ -4,7 +4,9 @@
 
 ## 直接使用
 
-双击 **dist/rust-xmind.exe**。这是 Windows x64 原生程序，无需安装开发环境。依赖 Windows 自带字体和图形驱动。可把 .xmind 文件拖入窗口，或拖到 exe 上打开；也可以在 Windows“打开方式”中选择此程序。
+双击 **dist/rust-xmind.exe**。这是 Windows x64 原生程序，带有 RustXmind 图标，无需安装开发环境。依赖 Windows 自带字体和图形驱动。可把 .xmind 文件拖入窗口，或拖到 exe 上打开；也可以在 Windows“打开方式”中选择此程序。
+
+安装向导提供“创建桌面快捷方式”选项，默认勾选；开始菜单快捷方式会自动创建。便携模式不创建快捷方式。
 
 打开后，左侧会自动扫描桌面和 OneDrive 桌面中的 `.xmind` 文件，包含最多 8 层子目录、最多显示 200 份。其他位置用“打开文件”选择。程序不会把个人导图打包进软件。
 
@@ -60,7 +62,7 @@
 
 ## 开发与测试
 
-需要 Rust stable（已使用 rustc 1.90.0、Windows MSVC 构建）。
+需要 Rust stable（已使用 rustc 1.90.0、Windows MSVC 构建）和 Windows SDK 的 `rc.exe`，用于把应用图标嵌入程序。生成安装包还需要 NSIS 3.11。
 
     cargo run --release
     cargo test

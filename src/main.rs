@@ -15,11 +15,20 @@ fn main() {
         .nth(1)
         .filter(|s| !s.to_string_lossy().starts_with("--"))
         .map(std::path::PathBuf::from);
+    let icon_image = image::load_from_memory(include_bytes!("../assets/rustxmind.png"))
+        .expect("内置 RustXmind 图标无效")
+        .to_rgba8();
+    let icon = eframe::egui::IconData {
+        width: icon_image.width(),
+        height: icon_image.height(),
+        rgba: icon_image.into_raw(),
+    };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1360., 880.])
             .with_min_inner_size([1200., 740.])
-            .with_title("RustXmind"),
+            .with_title("RustXmind")
+            .with_icon(icon),
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(

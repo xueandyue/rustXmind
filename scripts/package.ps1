@@ -56,7 +56,7 @@ try {
         $false
     )
 
-    foreach ($name in @('Cargo.toml', 'Cargo.lock', 'README.md', '.gitignore')) {
+    foreach ($name in @('Cargo.toml', 'Cargo.lock', 'README.md', '.gitignore', 'build.rs')) {
         $source = Join-Path $root $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
             throw ('Missing project file: ' + $source)
@@ -66,7 +66,7 @@ try {
         ) | Out-Null
     }
 
-    foreach ($folder in @('src', 'tests', 'scripts', 'docs', 'installer', 'dist')) {
+    foreach ($folder in @('src', 'tests', 'scripts', 'docs', 'installer', 'dist', 'assets', 'vendor')) {
         $folderPath = Join-Path $root $folder
         if (-not (Test-Path -LiteralPath $folderPath -PathType Container)) { continue }
         foreach ($file in Get-ChildItem -LiteralPath $folderPath -File -Recurse -Force) {
