@@ -81,9 +81,7 @@ fn ensure_empty_output(out: &Path) -> anyhow::Result<()> {
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 4 {
-        anyhow::bail!(
-            "用法：verify <原始目录> <全新验证输出目录> <本地验收清单.tsv>"
-        )
+        anyhow::bail!("用法：verify <原始目录> <全新验证输出目录> <本地验收清单.tsv>")
     }
     let base = PathBuf::from(&args[1]).canonicalize()?;
     anyhow::ensure!(base.is_dir(), "原始目录无效");
@@ -101,12 +99,21 @@ fn main() -> anyhow::Result<()> {
     for baseline in manifest {
         let rel = &baseline.relative;
         let path = base.join(rel).canonicalize()?;
-        anyhow::ensure!(path.starts_with(&base), "源文件不在原始目录内：{}", rel.display());
+        anyhow::ensure!(
+            path.starts_with(&base),
+            "源文件不在原始目录内：{}",
+            rel.display()
+        );
         let start = Instant::now();
         let d = Document::open(&path)?;
         let open_ms = start.elapsed().as_millis();
         let snap = d.snapshot();
-        let depth_now = snap.topics.iter().map(|(_, _, depth)| *depth).max().unwrap_or(0);
+        let depth_now = snap
+            .topics
+            .iter()
+            .map(|(_, _, depth)| *depth)
+            .max()
+            .unwrap_or(0);
         anyhow::ensure!(
             snap.topics.len() == baseline.nodes && depth_now == baseline.depth,
             "基线不匹配：{}（实际节点 {}、深度 {}）",
@@ -122,10 +129,10 @@ fn main() -> anyhow::Result<()> {
         d.save(&dest)?;
         let again = Document::open(&dest)?;
         anyhow::ensure!(snap == again.snapshot(), "往返数据不同：{}", rel.display());
-        for (key, value) in d.entries.iter() {
+        for (key, value) in d.entries().iter() {
             if key != "content.xml" {
                 anyhow::ensure!(
-                    again.entries.get(key) == Some(value),
+                    again.entries().get(key) == Some(value),
                     "附件发生变化：{}",
                     rel.display()
                 )
@@ -136,8 +143,13 @@ fn main() -> anyhow::Result<()> {
         let layout = layout::compute(&d, &font, &HashSet::new());
         let layout_ms = start.elapsed().as_millis();
         anyhow::ensure!(
-            layout.nodes.iter().filter(|node| node.image.is_some()).count() == snap.images.len(),
-            "内嵌图片未全部解码：{}",
+            layout
+                .nodes
+                .iter()
+                .map(|node| node.images.len())
+                .sum::<usize>()
+                == snap.images.len(),
+            "图片未全部进入布局：{}",
             rel.display()
         );
         anyhow::ensure!(

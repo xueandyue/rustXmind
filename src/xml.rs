@@ -1,6 +1,16 @@
 //! A small namespace-aware XML tree. Unknown elements and qualified attributes survive edits.
 use anyhow::{bail, Result};
+use std::borrow::Cow;
 use xml::reader::{EventReader, ParserConfig, XmlEvent};
+
+/// Hard cap on nesting for files we are willing to open. Imports must stay well below
+/// this so a document the app writes can always be opened again.
+pub const MAX_ELEMENT_DEPTH: usize = 256;
+/// Deepest topic level we let importers create. Each level nests three elements
+/// (`topic` → `children` → `topics`), and the `xmap-content`/`sheet` wrapper plus topic
+/// children such as `title`/`img` take a dozen more, so this stays inside
+/// [`MAX_ELEMENT_DEPTH`] with room to spare.
+pub const MAX_TOPIC_DEPTH: usize = (MAX_ELEMENT_DEPTH - 12) / 3;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Element(Element),
@@ -101,10 +111,29 @@ impl Element {
         self.items = vec![Item::Text(t)]
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        // XML 1.0 normalizes physical line endings before resolving character references.
-        let normalized = std::str::from_utf8(bytes)?
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
+        Self::parse_limited(bytes, usize::MAX)
+    }
+    pub fn parse_limited(bytes: &[u8], max_elements: usize) -> Result<Self> {
+        // Normalize only when needed; large XML files without CR bytes stay borrowed.
+        let text = std::str::from_utf8(bytes)?;
+        let normalized = if text.as_bytes().contains(&b'\r') {
+            let mut normalized = String::with_capacity(text.len());
+            let mut start = 0;
+            for (index, byte) in text.bytes().enumerate() {
+                if byte == b'\r' {
+                    normalized.push_str(&text[start..index]);
+                    normalized.push('\n');
+                    start = index + 1;
+                    if text.as_bytes().get(start) == Some(&b'\n') {
+                        start += 1;
+                    }
+                }
+            }
+            normalized.push_str(&text[start..]);
+            Cow::Owned(normalized)
+        } else {
+            Cow::Borrowed(text)
+        };
         let bytes = normalized.as_bytes();
         let cfg = ParserConfig::new()
             .trim_whitespace(false)
@@ -113,6 +142,7 @@ impl Element {
             .ignore_comments(false);
         let mut stack: Vec<Element> = vec![];
         let mut root = None;
+        let mut element_count = 0;
         for ev in EventReader::new_with_config(bytes, cfg) {
             match ev? {
                 XmlEvent::StartElement {
@@ -120,8 +150,12 @@ impl Element {
                     attributes,
                     namespace,
                 } => {
-                    if stack.len() > 256 {
-                        bail!("导图层级超过 256，无法安全打开")
+                    if element_count >= max_elements {
+                        bail!("XML 元素数量超过 {max_elements}")
+                    }
+                    element_count += 1;
+                    if stack.len() > MAX_ELEMENT_DEPTH {
+                        bail!("导图层级超过 {MAX_ELEMENT_DEPTH}，无法安全打开")
                     };
                     let mut e = Self::new(&qualified(&name));
                     for (k, v) in namespace.iter() {

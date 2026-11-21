@@ -28,7 +28,8 @@ fn main() {
             .with_inner_size([1360., 880.])
             .with_min_inner_size([1200., 740.])
             .with_title("RustXmind")
-            .with_icon(icon),
+            .with_icon(icon)
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(

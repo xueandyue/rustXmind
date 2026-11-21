@@ -738,14 +738,17 @@ impl State {
             physical_key
         );
 
+        // Local fork notice: upstream returns right after emitting Cut/Copy/Paste, which
+        // hides the key press from egui entirely. RustXmind needs the raw Ctrl+V key press
+        // to choose between pasting a copied branch and pasting clipboard text or an image,
+        // so the command event is emitted *and* the key event is still pushed below.
+        // Side effect: Shift+Delete now also reaches egui as a plain Delete key press.
         if let Some(logical_key) = logical_key {
             if pressed {
                 if is_cut_command(self.egui_input.modifiers, logical_key) {
                     self.egui_input.events.push(egui::Event::Cut);
-                    return;
                 } else if is_copy_command(self.egui_input.modifiers, logical_key) {
                     self.egui_input.events.push(egui::Event::Copy);
-                    return;
                 } else if is_paste_command(self.egui_input.modifiers, logical_key) {
                     if let Some(contents) = self.clipboard.get() {
                         let contents = contents.replace("\r\n", "\n");
@@ -753,7 +756,6 @@ impl State {
                             self.egui_input.events.push(egui::Event::Paste(contents));
                         }
                     }
-                    return;
                 }
             }
 

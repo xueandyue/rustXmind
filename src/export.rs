@@ -1,12 +1,80 @@
 use crate::{
     document::{atomic_write, title, topics, Document},
-    layout::{self, Box2, Typography, COLORS},
+    layout::{self, Box2, ImagePreview, Typography, COLORS},
     xml::{escape, Element},
 };
 use ab_glyph::{point, Font, PxScale, ScaleFont};
 use anyhow::{bail, Result};
 use image::{Rgba, RgbaImage};
 use std::{collections::HashSet, io::Cursor, path::Path};
+fn escape_outline_continuation(line: &str) -> String {
+    let indent = line.len() - line.trim_start().len();
+    let text = &line[indent..];
+    let bytes = text.as_bytes();
+    let hashes = bytes.iter().take_while(|byte| **byte == b'#').count();
+    let heading =
+        (1..=6).contains(&hashes) && (hashes == bytes.len() || bytes[hashes].is_ascii_whitespace());
+    let bullet = bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && bytes[1].is_ascii_whitespace();
+    let digits = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let ordered = digits > 0
+        && bytes
+            .get(digits)
+            .is_some_and(|byte| matches!(byte, b'.' | b')'))
+        && bytes.get(digits + 1).is_some_and(u8::is_ascii_whitespace);
+    let marker = text.trim().as_bytes();
+    let setext = !marker.is_empty() && marker.iter().all(|byte| matches!(byte, b'=' | b'-'));
+
+    let escape_at = if heading || bullet || setext {
+        Some(indent)
+    } else if ordered {
+        Some(indent + digits)
+    } else {
+        None
+    };
+    let mut escaped = line.to_owned();
+    if let Some(index) = escape_at {
+        escaped.insert(index, '\\');
+    }
+    escaped
+}
+
+/// Markdown has no way to escape whitespace at the edge of a list item, and the importer
+/// trims every line, so encode the runs we would otherwise lose as numeric references
+/// (`&#32;` / `&#9;`). The importer decodes them back before storing the title.
+fn encode_edge_whitespace(line: &str) -> String {
+    fn encode(segment: &str, out: &mut String) {
+        for ch in segment.chars() {
+            match ch {
+                ' ' => out.push_str("&#32;"),
+                '\t' => out.push_str("&#9;"),
+                _ => out.push(ch),
+            }
+        }
+    }
+    // A whitespace-only line would read back as a blank line and split the title, so
+    // encode all of it; otherwise the risk is limited to the two edge runs.
+    if line.trim_matches([' ', '\t']).is_empty() {
+        let mut out = String::new();
+        encode(line, &mut out);
+        return out;
+    }
+    let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let trailing = line.len() - line.trim_end_matches([' ', '\t']).len();
+    if leading == 0 && trailing == 0 {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    encode(&line[..leading], &mut out);
+    out.push_str(&line[leading..line.len() - trailing]);
+    encode(&line[line.len() - trailing..], &mut out);
+    out
+}
+
 pub fn markdown(doc: &Document) -> String {
     fn walk(e: &Element, d: usize, s: &mut String) {
         let raw = title(e);
@@ -24,9 +92,10 @@ pub fn markdown(doc: &Document) -> String {
         s.push_str(&format!(
             "{}- {}\n",
             "  ".repeat(d),
-            lines.next().unwrap_or("")
+            encode_edge_whitespace(lines.next().unwrap_or(""))
         ));
         for line in lines {
+            let line = escape_outline_continuation(&encode_edge_whitespace(line));
             s.push_str(&format!("{}  {}\n", "  ".repeat(d), line));
         }
         for k in ["attached", "summary", "detached"] {
@@ -256,19 +325,46 @@ pub fn png(doc: &Document, font: &Typography, path: &Path) -> Result<(u32, u32)>
                 color,
             )
         }
-        if let Some((p, r)) = &n.image {
-            if let Some(bytes) = doc.entries.get(p) {
-                if let Ok(img) = image::load_from_memory(bytes) {
-                    let ir = tr(*r);
-                    let resized = img
-                        .resize_exact(
-                            ir.w.max(1.) as u32,
-                            ir.h.max(1.) as u32,
-                            image::imageops::FilterType::Lanczos3,
-                        )
-                        .to_rgba8();
-                    image::imageops::overlay(&mut im, &resized, ir.x as i64, ir.y as i64);
-                }
+        for (path, rect, preview) in &n.images {
+            let image_rect = tr(*rect);
+            let decoded = if *preview == ImagePreview::Ready {
+                doc.entries()
+                    .get(path)
+                    .and_then(|bytes| image::load_from_memory(bytes).ok())
+            } else {
+                None
+            };
+            if let Some(img) = decoded {
+                let resized = img
+                    .resize_exact(
+                        image_rect.w.max(1.) as u32,
+                        image_rect.h.max(1.) as u32,
+                        image::imageops::FilterType::Lanczos3,
+                    )
+                    .to_rgba8();
+                image::imageops::overlay(
+                    &mut im,
+                    &resized,
+                    image_rect.x as i64,
+                    image_rect.y as i64,
+                );
+            } else {
+                let label = match preview {
+                    ImagePreview::TooLarge => "图片过大，未预览",
+                    ImagePreview::Ready | ImagePreview::Unsupported => "图片无法预览",
+                };
+                rounded(&mut im, image_rect, 4. * s, [238, 240, 248]);
+                let font_size = 12. * s;
+                let text_width = font.width(label, font_size);
+                text(
+                    &mut im,
+                    font,
+                    label,
+                    image_rect.x + ((image_rect.w - text_width) / 2.).max(2. * s),
+                    image_rect.y + ((image_rect.h - font_size) / 2.).max(2. * s),
+                    font_size,
+                    [85, 91, 112],
+                );
             }
         }
     }

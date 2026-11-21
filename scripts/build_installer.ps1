@@ -34,6 +34,22 @@ $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-P
 $binary = Join-Path $targetRoot 'release\rust-xmind.exe'
 if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "编译完成但找不到程序文件：$binary" }
 Copy-Item -LiteralPath $binary -Destination (Join-Path $dist 'rust-xmind.exe') -Force
+
+# A missing .rsrc section means the icon never reached the executable, which is how
+# 0.1.7 shipped shortcuts with a blank generic icon. Fail the build instead of packaging it.
+function Assert-EmbeddedIcon([string]$Path, [string]$Label) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+    $magic = [BitConverter]::ToUInt16($bytes, $pe + 24)
+    $dataDirs = $pe + 24 + $(if ($magic -eq 0x20B) { 112 } else { 96 })
+    $resourceRva = [BitConverter]::ToUInt32($bytes, $dataDirs + 16)
+    if ($resourceRva -eq 0) {
+        throw "$Label 没有资源节（.rsrc），图标缺失。检查 build.rs 是否为当前工具链编译了 installer\rustxmind.rc。"
+    }
+    Write-Output ("{0}资源节 RVA：0x{1:x}" -f $Label, $resourceRva)
+}
+
+Assert-EmbeddedIcon $binary '程序'
 if (-not $OutputDirectory) { $OutputDirectory = Split-Path -Parent $root }
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $output = Join-Path $OutputDirectory "RustXmind-$version-Setup-x64.exe"

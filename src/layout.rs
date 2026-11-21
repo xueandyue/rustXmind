@@ -3,7 +3,8 @@ use crate::{
     xml::Element,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use std::collections::HashSet;
+use std::{collections::HashSet, io::Cursor};
+pub const MAX_IMAGE_PIXELS: u32 = 25_000_000;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Box2 {
     pub x: f32,
@@ -48,9 +49,15 @@ pub struct Placed {
     pub font_size: f32,
     pub branch: usize,
     pub depth: usize,
-    pub image: Option<(String, Box2)>,
+    pub images: Vec<(String, Box2, ImagePreview)>,
     pub child_count: usize,
     pub summary: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImagePreview {
+    Ready,
+    TooLarge,
+    Unsupported,
 }
 #[derive(Clone)]
 pub struct Edge {
@@ -139,7 +146,7 @@ struct Tree<'a> {
     h: f32,
     total: f32,
     kids: Vec<Tree<'a>>,
-    image: Option<(String, f32, f32)>,
+    images: Vec<(String, f32, f32, ImagePreview)>,
 }
 fn measure<'a>(
     e: &'a Element,
@@ -153,25 +160,45 @@ fn measure<'a>(
     let mut w = lines.iter().map(|s| font.width(s, size)).fold(0., f32::max) + 40.;
     w = w.max(if depth == 0 { 190. } else { 92. });
     let mut h = lines.len() as f32 * (size * 1.45) + 24.;
-    let image = e
-        .child("img")
-        .and_then(|i| i.attr("xhtml:src").or_else(|| i.attr("src")))
-        .and_then(|src| {
+    let images = e
+        .elements()
+        .filter(|element| element.local() == "img")
+        .filter_map(|i| i.attr("xhtml:src").or_else(|| i.attr("src")))
+        .filter_map(|src| {
             let path = src.trim_start_matches("xap:");
-            let b = doc.entries.get(path)?;
-            let im = image::load_from_memory(b).ok()?;
-            let scale = (200. / im.width() as f32)
-                .min(145. / im.height() as f32)
-                .min(1.);
-            Some((
-                path.to_owned(),
-                im.width() as f32 * scale,
-                im.height() as f32 * scale,
-            ))
-        });
-    if let Some((_, iw, ih)) = &image {
-        w = w.max(iw + 32.);
-        h += ih + 12.;
+            let b = doc.entries().get(path)?;
+            let dimensions = image::ImageReader::new(Cursor::new(b.as_slice()))
+                .with_guessed_format()
+                .ok()
+                .and_then(|reader| reader.into_dimensions().ok());
+            let (width, height, preview) = match dimensions {
+                Some((width, height)) if width > 0 && height > 0 => {
+                    let preview = if width
+                        .checked_mul(height)
+                        .is_some_and(|pixels| pixels <= MAX_IMAGE_PIXELS)
+                    {
+                        ImagePreview::Ready
+                    } else {
+                        ImagePreview::TooLarge
+                    };
+                    (width as f32, height as f32, preview)
+                }
+                _ => (180., 48., ImagePreview::Unsupported),
+            };
+            let scale = (200. / width).min(145. / height).min(1.);
+            let (display_width, display_height) = if preview == ImagePreview::TooLarge {
+                (180., 48.)
+            } else {
+                (width * scale, height * scale)
+            };
+            Some((path.to_owned(), display_width, display_height, preview))
+        })
+        .collect::<Vec<_>>();
+    if !images.is_empty() {
+        let image_height = images.iter().map(|(_, _, h, _)| h + 12.).sum::<f32>();
+        let image_width = images.iter().map(|(_, w, _, _)| w + 32.).fold(0., f32::max);
+        w = w.max(image_width);
+        h += image_height;
     }
     let kids = if closed.contains(e.attr("id").unwrap_or("")) {
         vec![]
@@ -191,7 +218,7 @@ fn measure<'a>(
         h,
         total,
         kids,
-        image,
+        images,
     }
 }
 fn place(
@@ -211,17 +238,29 @@ fn place(
         w: t.w,
         h: t.h,
     };
-    let image = t.image.as_ref().map(|(p, w, h)| {
-        (
-            p.clone(),
-            Box2 {
-                x: x + (t.w - w) / 2.,
-                y: r.bottom() - h - 12.,
-                w: *w,
-                h: *h,
-            },
-        )
-    });
+    let mut image_bottom = r.bottom() - 12.;
+    let images = t
+        .images
+        .iter()
+        .rev()
+        .map(|(path, w, h, preview)| {
+            let image = (
+                path.clone(),
+                Box2 {
+                    x: x + (t.w - w) / 2.,
+                    y: image_bottom - h,
+                    w: *w,
+                    h: *h,
+                },
+                *preview,
+            );
+            image_bottom -= h + 12.;
+            image
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     out.nodes.push(Placed {
         id: t.e.attr("id").unwrap_or("").into(),
         rect: r,
@@ -229,7 +268,7 @@ fn place(
         font_size: t.size,
         branch,
         depth,
-        image,
+        images,
         child_count: topics(t.e, "attached").len(),
         summary: false,
     });
