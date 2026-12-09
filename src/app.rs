@@ -6,10 +6,14 @@ use rust_xmind::{
     layout::{self, Box2, Layout, Typography, COLORS},
 };
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet},
     hash::{Hash, Hasher},
     io::{Cursor, Read},
     path::{Path, PathBuf},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 const INK: Color32 = Color32::from_rgb(43, 51, 77);
@@ -20,6 +24,12 @@ const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IMAGE_PIXELS: u32 = layout::MAX_IMAGE_PIXELS;
 const MAX_IMAGE_BATCH_BYTES: usize = 128 * 1024 * 1024;
 const MAX_IMAGE_BATCH_COUNT: usize = 32;
+/// 预览纹理的最长边。画布上图片最大显示 200×145，缩放上限 3 倍，再算上高 DPI 也够用；
+/// 按原尺寸上传一张 2500 万像素的图会独占约 100 MB 显存。
+const PREVIEW_MAX_EDGE: u32 = 1024;
+/// 同时排队等待解码的图片张数。解码在后台线程做，这个上限只用来兜住峰值内存
+/// （每张结果约 4 MB）和「一次拖入 32 张」时的排队长度。
+const MAX_IMAGE_DECODES_IN_FLIGHT: usize = 4;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 #[derive(Clone)]
 enum Action {
@@ -79,6 +89,66 @@ fn clipboard_image_png(image: ClipboardImage) -> anyhow::Result<Vec<u8>> {
     let mut png = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(rgba).write_to(&mut png, image::ImageFormat::Png)?;
     Ok(png.into_inner())
+}
+/// 解码内嵌图片并先缩到预览尺寸再上传纹理。解码器本身没法降采样，但这里可以只保留
+/// 一张缩小的 RGBA，避免「原图 + RGBA + ColorImage」三份全尺寸拷贝同时存在。
+fn preview_color_image(bytes: &[u8]) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (width, height) = (img.width(), img.height());
+    let edge = width.max(height);
+    let img = if edge > PREVIEW_MAX_EDGE {
+        let scale = PREVIEW_MAX_EDGE as f32 / edge as f32;
+        // thumbnail 是盒式采样，比 Triangle/Lanczos 在这种 4 倍以上降采样里快一个量级，
+        // 缩略图观感几乎无差别。
+        img.thumbnail(
+            ((width as f32 * scale) as u32).max(1),
+            ((height as f32 * scale) as u32).max(1),
+        )
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    Some(ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
+}
+/// 内嵌图片的字节表。整表用 Arc 共享，投递一次解码任务只是克隆一个指针，
+/// 不会把几十 MB 的附件再复制一遍。
+type ImageEntries = Arc<BTreeMap<String, Vec<u8>>>;
+/// 后台解码线程：主线程只管「要这张图」和「收结果」，25 MP 图的几百毫秒解码
+/// 不再落在绘制帧里。单线程串行解码，天然就是「一次只解一张」。
+struct ImageDecoder {
+    jobs: Sender<(u64, String, ImageEntries)>,
+    results: Receiver<(u64, String, Option<ColorImage>)>,
+    /// 已投递、结果还没回来的路径，用来避免同一张图重复排队。
+    pending: HashSet<String>,
+    /// 文档每被整体替换一次就加一。旧文档在途的结果靠它丢掉，
+    /// 否则同名的 `attachments/1.png` 会把上一张图贴到新文档上。
+    generation: u64,
+}
+impl ImageDecoder {
+    fn spawn() -> Self {
+        let (jobs, job_rx) = mpsc::channel::<(u64, String, ImageEntries)>();
+        let (result_tx, results) = mpsc::channel::<(u64, String, Option<ColorImage>)>();
+        // 线程起不来也不致命：send 会失败，调用方退回主线程同步解码。
+        let _ = std::thread::Builder::new()
+            .name("image-decode".into())
+            .spawn(move || {
+                while let Ok((generation, path, entries)) = job_rx.recv() {
+                    let decoded = entries.get(&path).and_then(|bytes| preview_color_image(bytes));
+                    if result_tx.send((generation, path, decoded)).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            jobs,
+            results,
+            pending: HashSet::new(),
+            generation: 0,
+        }
+    }
 }
 fn clipboard_text_topics(text: String) -> anyhow::Result<Option<Vec<String>>> {
     anyhow::ensure!(
@@ -436,6 +506,10 @@ pub struct MindApp {
     status: String,
     images: HashMap<String, TextureHandle>,
     image_failures: HashSet<String>,
+    /// 当前文档引用到的图片路径，`rebuild` 时刷新。解码结果回来时用它判断这张图
+    /// 是不是已经被删掉了，避免往缓存里塞一个没人引用的纹理。
+    image_refs: HashSet<String>,
+    decoder: ImageDecoder,
     drag: Option<String>,
     clipboard: Option<ClipboardBranch>,
     branch_clipboard_version: Option<ClipboardVersion>,
@@ -556,6 +630,8 @@ impl MindApp {
             status: "所有想法，只保存在你的电脑上".into(),
             images: HashMap::new(),
             image_failures: HashSet::new(),
+            image_refs: HashSet::new(),
+            decoder: ImageDecoder::spawn(),
             drag: None,
             clipboard: None,
             branch_clipboard_version: None,
@@ -609,6 +685,97 @@ impl MindApp {
             self.selected = self.doc.root_id();
         }
         self.outline_rows = Self::collect_outline_rows(&self.doc, &self.closed);
+        // 一次 snapshot 同时喂给「谁还在用图」和解码结果校验，别为了省事再走一遍。
+        self.image_refs = self
+            .doc
+            .snapshot()
+            .images
+            .into_iter()
+            .collect::<HashSet<String>>();
+        self.prune_image_cache();
+    }
+    /// 丢掉文档已不再引用的纹理与失败记录：删除主题、撤销粘贴之后显存才会回落，
+    /// 否则缓存只涨不落。
+    fn prune_image_cache(&mut self) {
+        if self.images.is_empty() && self.image_failures.is_empty() {
+            return;
+        }
+        self.images.retain(|path, _| self.image_refs.contains(path));
+        self.image_failures
+            .retain(|path| self.image_refs.contains(path));
+    }
+    /// 收后台解码的结果。纹理必须在主线程上传，所以解码线程只回 `ColorImage`。
+    fn poll_image_results(&mut self, ctx: &Context) {
+        loop {
+            let (generation, path, decoded) = match self.decoder.results.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // 解码线程没了：清掉排队，让 ensure 退回主线程同步解码，
+                    // 否则会一直停在占位上并每帧请求重绘。
+                    self.decoder.pending.clear();
+                    break;
+                }
+            };
+            self.decoder.pending.remove(&path);
+            if generation != self.decoder.generation {
+                continue;
+            }
+            // 解码期间这张图可能已经被删了，别再往缓存里塞。
+            if !self.image_refs.contains(&path) {
+                continue;
+            }
+            match decoded {
+                Some(col) => {
+                    self.images.insert(
+                        path.clone(),
+                        ctx.load_texture(&path, col, TextureOptions::LINEAR),
+                    );
+                }
+                None => {
+                    self.image_failures.insert(path);
+                }
+            }
+        }
+        // 有任务在飞就必须让下一帧回来收结果，否则会一直停在占位上。
+        if !self.decoder.pending.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+    /// 保证某张图最终有纹理：已缓存/已失败/在排队就什么都不做，否则投递给解码线程；
+    /// 线程不可用时退回主线程同步解码，宁可卡一帧也不要留个空框。
+    fn ensure_image_texture(&mut self, ctx: &Context, path: &str) {
+        if self.images.contains_key(path)
+            || self.image_failures.contains(path)
+            || self.decoder.pending.contains(path)
+            || self.decoder.pending.len() >= MAX_IMAGE_DECODES_IN_FLIGHT
+        {
+            return;
+        }
+        let entries = self.doc.entries_shared();
+        if self
+            .decoder
+            .jobs
+            .send((self.decoder.generation, path.to_owned(), entries.clone()))
+            .is_ok()
+        {
+            self.decoder.pending.insert(path.to_owned());
+            // 投递这一帧结束时必须安排下一帧，否则窗口空闲时结果没人来收，
+            // 图会一直停在占位上直到用户碰一下鼠标。
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        match entries.get(path).and_then(|bytes| preview_color_image(bytes)) {
+            Some(col) => {
+                self.images.insert(
+                    path.to_owned(),
+                    ctx.load_texture(path, col, TextureOptions::LINEAR),
+                );
+            }
+            None => {
+                self.image_failures.insert(path.to_owned());
+            }
+        }
     }
     fn collect_outline_rows(doc: &Document, closed: &HashSet<String>) -> Vec<OutlineRow> {
         fn walk(
@@ -696,6 +863,10 @@ impl MindApp {
         self.redo.clear();
         self.images.clear();
         self.image_failures.clear();
+        self.image_refs.clear();
+        // 换了文档，在途的解码结果属于上一份文件，加一代让它们回来时被丢掉。
+        self.decoder.generation += 1;
+        self.decoder.pending.clear();
         self.editor = None;
         self.search.clear();
         self.replace_text.clear();
@@ -963,6 +1134,39 @@ impl MindApp {
             self.status = format!("已从剪贴板创建 {} 个子主题", ids.len());
         }
     }
+    /// 截图贴成一条新分支，而不是撑大用户已经写好的那个主题。粘贴文字本来就会新建
+    /// 子主题，两边保持一致后，一次 Ctrl+V 永远只多一条分支。
+    ///
+    /// 子主题留空标题（和 XMind 在画布上贴图的表现一致），按 F2 可命名；概要主题
+    /// 挂不了 attached 子主题，退回「贴到选中主题」的老行为。
+    fn paste_image_topic(&mut self, png: Vec<u8>) {
+        let parent = self.selected.clone();
+        if !self.selected_is_attached() {
+            let mut inserted = false;
+            self.change(|doc| {
+                doc.add_image(&parent, png)?;
+                inserted = true;
+                Ok(())
+            });
+            if inserted {
+                self.status = "截图已粘贴到选中主题".into();
+            }
+            return;
+        }
+        let mut inserted = None;
+        self.change(|doc| {
+            let child = doc.add_children(&parent, &[String::new()])?;
+            doc.add_images(&child[0], vec![ImageAsset::png(png)])?;
+            inserted = Some(child[0].clone());
+            Ok(())
+        });
+        if let Some(child) = inserted.filter(|id| self.doc.node(id).is_some()) {
+            self.closed.remove(&parent);
+            self.selected = child;
+            self.rebuild();
+            self.status = "已新建子主题并放入截图，F2 可命名".into();
+        }
+    }
     fn add_image_files(&mut self, target: String, paths: Vec<PathBuf>) {
         if paths.len() > MAX_IMAGE_BATCH_COUNT {
             self.error = Some(format!("一次最多可添加 {MAX_IMAGE_BATCH_COUNT} 张图片"));
@@ -1146,7 +1350,10 @@ impl MindApp {
             if xml != self.autosaved {
                 let result = std::fs::create_dir_all(&self.recovery_dir)
                     .map_err(anyhow::Error::from)
-                    .and_then(|_| self.doc.save(&self.recovery_dir.join("autosave.xmind")));
+                    .and_then(|_| {
+                        self.doc
+                            .save_unchecked_for_autosave(&self.recovery_dir.join("autosave.xmind"))
+                    });
                 match result {
                     Ok(()) => {
                         self.autosaved = xml;
@@ -1216,18 +1423,7 @@ impl MindApp {
                         .unwrap_or(ClipboardData::Empty);
                     match data {
                         ClipboardData::Image(image) => match clipboard_image_png(image) {
-                            Ok(png) => {
-                                let selected = self.selected.clone();
-                                let mut inserted = false;
-                                self.change(|doc| {
-                                    doc.add_image(&selected, png)?;
-                                    inserted = true;
-                                    Ok(())
-                                });
-                                if inserted {
-                                    self.status = "截图已粘贴到选中主题".into();
-                                }
-                            }
+                            Ok(png) => self.paste_image_topic(png),
                             Err(e) => self.error = Some(format!("无法粘贴截图：{e:#}")),
                         },
                         ClipboardData::Text(text) => match clipboard_text_topics(text) {
@@ -2042,28 +2238,9 @@ impl MindApp {
                 );
             }
             for (path, b, preview) in &n.images {
-                if *preview == layout::ImagePreview::Ready
-                    && !self.images.contains_key(path)
-                    && !self.image_failures.contains(path)
-                {
-                    let decoded = self
-                        .doc
-                        .entries()
-                        .get(path)
-                        .and_then(|bytes| image::load_from_memory(bytes).ok());
-                    if let Some(img) = decoded {
-                        let img = img.to_rgba8();
-                        let col = ColorImage::from_rgba_unmultiplied(
-                            [img.width() as usize, img.height() as usize],
-                            img.as_raw(),
-                        );
-                        self.images.insert(
-                            path.clone(),
-                            ui.ctx().load_texture(path, col, TextureOptions::LINEAR),
-                        );
-                    } else {
-                        self.image_failures.insert(path.clone());
-                    }
+                if *preview == layout::ImagePreview::Ready {
+                    // 解码在后台线程做，这里只是投递任务，不会卡住当前帧。
+                    self.ensure_image_texture(ui.ctx(), path);
                 }
                 if let Some(tex) = self.images.get(path) {
                     painter.image(
@@ -2078,9 +2255,12 @@ impl MindApp {
                         layout::ImagePreview::TooLarge => {
                             ("图片过大，未预览", Color32::from_rgb(238, 240, 248))
                         }
-                        layout::ImagePreview::Ready | layout::ImagePreview::Unsupported => {
+                        layout::ImagePreview::Unsupported => {
                             ("图片无法预览", Color32::from_rgb(244, 239, 239))
                         }
+                        // Ready 但纹理还没回来（后台解码中）：先给个安静的占位，
+                        // 不要写“无法预览”误导用户。
+                        layout::ImagePreview::Ready => ("", Color32::from_rgb(242, 244, 250)),
                     };
                     painter.rect_filled(rect, 5. * zoom, color);
                     painter.rect_stroke(
@@ -2088,13 +2268,15 @@ impl MindApp {
                         5. * zoom,
                         Stroke::new(1., Color32::from_rgb(190, 195, 207)),
                     );
-                    painter.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional((11. * zoom).max(8.)),
-                        MUTED,
-                    );
+                    if !label.is_empty() {
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional((11. * zoom).max(8.)),
+                            MUTED,
+                        );
+                    }
                 }
             }
             if !blocked {
@@ -2387,12 +2569,14 @@ impl MindApp {
             }
         }
         if self.help {
-            Window::new("让思路流动起来").open(&mut self.help).collapsible(false).default_width(460.).show(ctx,|ui|{for (k,v) in [("Tab / Enter","添加子主题 / 同级主题"),("双击 / F2","编辑主题，Enter 换行，Ctrl+Enter 完成"),("Delete","删除选中主题及子树"),("拖动主题","中央改父级，上下边缘调整顺序"),("Alt+↑ / Alt+↓","同级主题上移 / 下移"),("Space / + − 圆钮","折叠或展开分支"),("拖动空白 / Ctrl+滚轮","平移画布 / 缩放"),("Ctrl+0 / Ctrl+F","适应窗口 / 搜索主题"),("Ctrl+Z / Ctrl+Y","撤销 / 重做"),("Ctrl+C / X / V","复制、剪切分支；Ctrl+V 可粘贴文字或截图"),("Ctrl+S / Ctrl+Shift+S","保存 / 另存为（覆盖前自动备份）"),("Ctrl+N / Ctrl+O","新建 / 打开")]{ui.horizontal(|ui|{ui.add_sized([170.,22.],Label::new(RichText::new(k).strong()));ui.label(v);});}ui.separator();ui.label("支持 XMind 8 单画布文件。节点右键菜单可复制、剪切和粘贴整条分支；画布上按 Ctrl+V 可粘贴文字生成子主题或插入截图，也可将 PNG/JPG/GIF/BMP 拖到主题添加图片；覆盖保存前在同目录创建备份；下次启动恢复最近文件、缩放和折叠状态。Ctrl+滚轮缩放（也可直接滚轮），并以鼠标位置为缩放中心。PNG 导出包含整张导图，自动展开所有分支。概要与外框覆盖的主题需保持连续。");});
+            Window::new("让思路流动起来").open(&mut self.help).collapsible(false).default_width(460.).show(ctx,|ui|{for (k,v) in [("Tab / Enter","添加子主题 / 同级主题"),("双击 / F2","编辑主题，Enter 换行，Ctrl+Enter 完成"),("Delete","删除选中主题及子树"),("拖动主题","中央改父级，上下边缘调整顺序"),("Alt+↑ / Alt+↓","同级主题上移 / 下移"),("Space / + − 圆钮","折叠或展开分支"),("拖动空白 / Ctrl+滚轮","平移画布 / 缩放"),("Ctrl+0 / Ctrl+F","适应窗口 / 搜索主题"),("Ctrl+Z / Ctrl+Y","撤销 / 重做"),("Ctrl+C / X / V","复制、剪切分支；Ctrl+V 可粘贴文字或截图，各自新建子主题"),("Ctrl+S / Ctrl+Shift+S","保存 / 另存为（覆盖前自动备份）"),("Ctrl+N / Ctrl+O","新建 / 打开")]{ui.horizontal(|ui|{ui.add_sized([170.,22.],Label::new(RichText::new(k).strong()));ui.label(v);});}ui.separator();ui.label("支持 XMind 8 单画布文件。节点右键菜单可复制、剪切和粘贴整条分支；画布上按 Ctrl+V 可粘贴文字生成子主题、把截图新建为带图的子主题，也可将 PNG/JPG/GIF/BMP 拖到主题添加图片；覆盖保存前在同目录创建备份；下次启动恢复最近文件、缩放和折叠状态。Ctrl+滚轮缩放（也可直接滚轮），并以鼠标位置为缩放中心。PNG 导出包含整张导图，自动展开所有分支。概要与外框覆盖的主题需保持连续。");});
         }
     }
 }
 impl eframe::App for MindApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // 先收后台解码结果，本帧绘制就能直接用上，少等一帧。
+        self.poll_image_results(ctx);
         if let Some(path) = self.preview.clone() {
             self.preview_frame += 1;
             for event in ctx.input(|i| i.events.clone()) {
@@ -2578,6 +2762,155 @@ mod tests {
         a.recover = None;
         a.replace(Document::demo(), None, false);
         a
+    }
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn preview_textures_are_capped_at_the_preview_edge() {
+        // 25 MP 的图按原尺寸上传要占 100 MB 显存，预览必须缩到 PREVIEW_MAX_EDGE 以内。
+        let large = preview_color_image(&png_bytes(3000, 1500)).unwrap();
+        assert!(large.size[0] <= PREVIEW_MAX_EDGE as usize, "{:?}", large.size);
+        assert!(large.size[0] + 1 >= PREVIEW_MAX_EDGE as usize, "{:?}", large.size);
+        let ratio = large.size[1] as f32 / large.size[0] as f32;
+        assert!((ratio - 0.5).abs() < 0.01, "{:?}", large.size);
+
+        // 小图不放大，避免糊掉。
+        assert_eq!(preview_color_image(&png_bytes(120, 80)).unwrap().size, [120, 80]);
+        assert!(preview_color_image(b"not an image").is_none());
+    }
+
+    #[test]
+    fn pasted_screenshot_creates_a_child_topic_with_the_image() {
+        let mut a = app();
+        let parent = a.selected.clone();
+        a.paste_image_topic(png_bytes(32, 32));
+        let child = a.selected.clone();
+        assert_ne!(child, parent);
+        assert_eq!(a.doc.parent(&child).as_deref(), Some(parent.as_str()));
+        assert_eq!(title(a.doc.node(&child).unwrap()), "");
+        assert_eq!(a.doc.snapshot().images.len(), 1);
+
+        // 建主题和挂图在同一次 change 里，撤销应该一步撤干净。
+        a.undo();
+        assert_eq!(a.doc.snapshot().images.len(), 0);
+        assert!(a.doc.node(&child).is_none());
+    }
+
+    #[test]
+    fn deleting_an_image_topic_evicts_its_texture() {
+        let mut a = app();
+        let ctx = Context::default();
+        a.paste_image_topic(png_bytes(32, 32));
+        let path = a.doc.snapshot().images[0].clone();
+        a.images.insert(
+            path,
+            ctx.load_texture(
+                "probe",
+                ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+                TextureOptions::LINEAR,
+            ),
+        );
+        a.image_failures.insert("attachments/gone.png".into());
+
+        a.delete();
+
+        assert!(a.images.is_empty(), "{:?}", a.images.keys());
+        assert!(a.image_failures.is_empty(), "{:?}", a.image_failures);
+    }
+
+    #[test]
+    fn an_image_only_topic_does_not_reserve_an_empty_text_line() {
+        // 粘贴截图建出来的子主题只有图、没有标题。`wrap("")` 会返回一个空串，
+        // 按行数算高会凭空多出 23px，图被挤到框的下半截。
+        let mut d = Document::blank();
+        let root = d.root_id();
+        let child = d.add_children(&root, &[String::new()]).unwrap()[0].clone();
+        d.add_images(&child, vec![ImageAsset::png(png_bytes(100, 80))])
+            .unwrap();
+        let l = layout::compute(&d, &Typography::load().unwrap(), &HashSet::new());
+        let n = l.nodes.iter().find(|n| n.id == child).unwrap();
+        // 100×80 按 1:1 显示，节点高 = 80 + 上下各 12 的内边距。
+        assert!((n.rect.h - 104.).abs() < 1.5, "{}", n.rect.h);
+    }
+
+    #[test]
+    fn pruning_keeps_textures_that_are_still_referenced() {
+        // 淘汰只能回收「文档已经不再引用」的纹理，不能把在用的也清掉，
+        // 否则每次 rebuild 都会触发一轮重新解码。
+        let mut a = app();
+        let ctx = Context::default();
+        a.paste_image_topic(png_bytes(16, 16));
+        let path = a.doc.snapshot().images[0].clone();
+        a.images.insert(
+            path.clone(),
+            ctx.load_texture(
+                "keep",
+                ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+                TextureOptions::LINEAR,
+            ),
+        );
+        a.rebuild();
+        assert!(a.images.contains_key(&path), "{:?}", a.images.keys());
+    }
+
+    #[test]
+    fn queueing_a_decode_schedules_the_next_frame() {
+        // 投递任务那一帧必须安排下一帧，否则窗口空闲时没人来收结果，
+        // 图会一直停在占位上直到用户碰一下鼠标。
+        let mut a = app();
+        let ctx = Context::default();
+        a.paste_image_topic(png_bytes(32, 32));
+        let path = a.doc.snapshot().images[0].clone();
+        a.ensure_image_texture(&ctx, &path);
+        assert!(a.decoder.pending.contains(&path));
+        assert!(ctx.has_requested_repaint(), "投递解码任务后没有安排重绘");
+    }
+
+    #[test]
+    fn image_decode_runs_off_the_paint_thread() {
+        // 投递任务那一帧不该已经拿到纹理——解码必须发生在后台线程，
+        // 否则 25 MP 的图仍会卡住绘制。
+        let mut a = app();
+        let ctx = Context::default();
+        a.paste_image_topic(png_bytes(64, 48));
+        let path = a.doc.snapshot().images[0].clone();
+        a.ensure_image_texture(&ctx, &path);
+        assert!(a.images.is_empty(), "解码不应在调用线程同步完成");
+        assert!(a.decoder.pending.contains(&path));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while a.images.is_empty() && Instant::now() < deadline {
+            a.poll_image_results(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a.images.contains_key(&path), "后台解码结果没有回来");
+        assert!(a.decoder.pending.is_empty(), "{:?}", a.decoder.pending);
+    }
+
+    #[test]
+    fn decode_results_from_a_previous_document_are_dropped() {
+        // 换文档后在途的结果属于上一份文件，同名路径也不能串到新文档上。
+        let mut a = app();
+        let ctx = Context::default();
+        a.paste_image_topic(png_bytes(32, 32));
+        let path = a.doc.snapshot().images[0].clone();
+        a.ensure_image_texture(&ctx, &path);
+        a.decoder.generation += 1;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !a.decoder.pending.is_empty() && Instant::now() < deadline {
+            a.poll_image_results(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a.decoder.pending.is_empty(), "{:?}", a.decoder.pending);
+        assert!(a.images.is_empty(), "{:?}", a.images.keys());
     }
     #[test]
     fn undo_redo_restores_clean_state() {

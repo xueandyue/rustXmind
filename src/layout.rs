@@ -159,7 +159,6 @@ fn measure<'a>(
     let lines = font.wrap(&title(e), size, if depth == 0 { 280. } else { 228. });
     let mut w = lines.iter().map(|s| font.width(s, size)).fold(0., f32::max) + 40.;
     w = w.max(if depth == 0 { 190. } else { 92. });
-    let mut h = lines.len() as f32 * (size * 1.45) + 24.;
     let images = e
         .elements()
         .filter(|element| element.local() == "img")
@@ -194,6 +193,16 @@ fn measure<'a>(
             Some((path.to_owned(), display_width, display_height, preview))
         })
         .collect::<Vec<_>>();
+    // 只有图片、没有标题的节点（粘贴截图会建出这种）不该为那行空文本留位置：
+    // `wrap("")` 返回一个空串，按行数算会凭空多出 23px，图被挤到框的下半截。
+    let text_lines = if title(e).is_empty() && !images.is_empty() {
+        0
+    } else {
+        lines.len()
+    };
+    // 没有文本行时上下内边距各 12，图片才能居中；有文本行时仍保留原来的 24。
+    let pad = if text_lines == 0 { 12. } else { 24. };
+    let mut h = text_lines as f32 * (size * 1.45) + pad;
     if !images.is_empty() {
         let image_height = images.iter().map(|(_, _, h, _)| h + 12.).sum::<f32>();
         let image_width = images.iter().map(|(_, w, _, _)| w + 32.).fold(0., f32::max);

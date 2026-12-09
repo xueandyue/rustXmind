@@ -56,24 +56,48 @@ impl Seek for CountingWriter {
     }
 }
 
+fn deflated() -> SimpleFileOptions {
+    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
+}
+
+/// 每个条目该用什么压缩方式。实测（15.4 MB 噪点 PNG / 4.8 MB JPEG / 193 KB 真实界面截图）：
+///
+/// - JPG/GIF/WebP 已经是熵编码，再 deflate 只能省 1% 左右，却要按 MB 级烧 CPU（4.8 MB 花 110 ms），
+///   直接 stored。
+/// - PNG 虽然也是压缩格式，但 `image` 用 fdeflate 编码，二次 deflate 还能再省 20%~40%
+///   （193 KB 截图 → 135 KB），所以保留压缩；最低级别与最高级别几乎同尺寸，速度快 6 倍。
+/// - BMP 是裸位图，照旧走 deflate。
+fn entry_options(name: &str) -> SimpleFileOptions {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        return deflated().compression_level(Some(1));
+    }
+    if [".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    }
+    deflated()
+}
+
 fn write_archive<W: Write + Seek>(
     mut zip: ZipWriter<W>,
     entries: &BTreeMap<String, Vec<u8>>,
     content: &[u8],
 ) -> Result<W> {
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     for (name, bytes) in entries.iter() {
         if name == "content.xml" {
             continue;
         }
         if name.ends_with('/') {
-            zip.add_directory(name, options)?;
+            zip.add_directory(name, deflated())?;
         } else {
-            zip.start_file(name, options)?;
+            zip.start_file(name, entry_options(name))?;
             zip.write_all(bytes)?;
         }
     }
-    zip.start_file("content.xml", options)?;
+    zip.start_file("content.xml", deflated())?;
     zip.write_all(content)?;
     Ok(zip.finish()?)
 }
@@ -409,6 +433,12 @@ impl Document {
         self.entries.as_ref()
     }
 
+    /// 附件表的共享句柄，克隆只加引用计数。给后台解码线程用：整表交给它，
+    /// 它自己按路径取字节，主线程不用先复制一份几十 MB 的附件。
+    pub fn entries_shared(&self) -> Arc<BTreeMap<String, Vec<u8>>> {
+        Arc::clone(&self.entries)
+    }
+
     /// Mutable XML access for tests and tools that build fixtures by hand.
     /// It drops the cached size budget because the edit bypasses validation.
     pub fn xml_mut(&mut self) -> &mut Element {
@@ -633,6 +663,15 @@ impl Document {
         let bytes = self.bytes()?;
         Self::from_bytes(&bytes).context("保存前完整性校验失败")?;
         atomic_write(path, &bytes)
+    }
+    /// 自动暂存专用：跳过保存前的完整重解析（`save` 会把刚写好的归档再解一遍）。
+    /// 崩溃恢复只求尽快落盘，省下的解析时间直接换成更短的写盘窗口；用户主动保存
+    /// 仍走 `save`，保留自校验。
+    ///
+    /// 名字里带 `unchecked` 是故意的：调用方要自己保证写出去的内容随后仍能被
+    /// `from_bytes` 读回来，只有「反正马上会被下一次暂存覆盖」的场景才该用它。
+    pub fn save_unchecked_for_autosave(&self, path: &Path) -> Result<()> {
+        atomic_write(path, &self.bytes()?)
     }
     pub fn rename(&mut self, id: &str, text: String) -> Result<()> {
         let existing = find(&self.xml, id).context("找不到主题")?;

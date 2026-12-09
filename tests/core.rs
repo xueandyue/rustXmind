@@ -270,6 +270,84 @@ fn images_keep_their_original_encoding() {
 }
 
 #[test]
+fn attachments_use_the_cheapest_compression_that_still_shrinks_them() {
+    // JPEG 再 deflate 只省 1%，直接 stored；PNG（fdeflate 编码）二次压缩还能省 20%~40%，
+    // 保留压缩；BMP 是裸位图，照旧 deflate。
+    let mut d = Document::blank();
+    let r = d.root_id();
+    d.add_images(
+        &r,
+        vec![
+            ImageAsset::new("png", b"png bytes".to_vec()),
+            ImageAsset::new("jpg", b"jpeg bytes".to_vec()),
+            ImageAsset::new("bmp", b"bmp bytes".to_vec()),
+        ],
+    )
+    .unwrap();
+
+    let bytes = d.bytes().unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut methods = std::collections::HashMap::new();
+    for index in 0..zip.len() {
+        let file = zip.by_index(index).unwrap();
+        methods.insert(file.name().to_owned(), file.compression());
+    }
+    let method_of = |ext: &str| {
+        methods
+            .iter()
+            .find(|(name, _)| name.ends_with(ext))
+            .map(|(_, method)| *method)
+    };
+    assert_eq!(
+        method_of(".jpg"),
+        Some(zip::CompressionMethod::Stored),
+        "{methods:?}"
+    );
+    assert_eq!(
+        method_of(".png"),
+        Some(zip::CompressionMethod::Deflated),
+        "{methods:?}"
+    );
+    assert_eq!(
+        method_of(".bmp"),
+        Some(zip::CompressionMethod::Deflated),
+        "{methods:?}"
+    );
+    assert_eq!(
+        methods.get("content.xml"),
+        Some(&zip::CompressionMethod::Deflated),
+        "{methods:?}"
+    );
+
+    // 自动暂存跳过重解析，但写出来的文件仍必须是合法归档。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("autosave.xmind");
+    d.save_unchecked_for_autosave(&path).unwrap();
+    let reopened = Document::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(reopened.snapshot().images.len(), 3);
+}
+
+#[test]
+fn screenshot_topic_round_trips_with_an_empty_title() {
+    // 粘贴截图会新建一个标题留空的子主题，它必须能原样存取并保留图片。
+    let mut d = Document::blank();
+    let r = d.root_id();
+    let child = d.add_children(&r, &[String::new()]).unwrap()[0].clone();
+    let mut png = std::io::Cursor::new(Vec::new());
+    let pixels = image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]));
+    image::DynamicImage::ImageRgba8(pixels)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    d.add_images(&child, vec![ImageAsset::png(png.into_inner())])
+        .unwrap();
+
+    let reopened = Document::from_bytes(&d.bytes().unwrap()).unwrap();
+    assert_eq!(title(reopened.node(&child).unwrap()), "");
+    assert_eq!(reopened.snapshot().images.len(), 1);
+    assert!(topics(reopened.node(&child).unwrap(), "attached").is_empty());
+}
+
+#[test]
 fn image_insertion_declares_missing_xhtml_namespace() {
     let mut d = Document::blank();
     let r = d.root_id();
