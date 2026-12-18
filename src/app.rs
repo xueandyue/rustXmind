@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         mpsc::{self, Receiver, Sender},
+        atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -67,12 +68,79 @@ struct ClipboardSnapshot {
     version: ClipboardVersion,
     data: ClipboardData,
 }
+enum PastePreview {
+    Branch,
+    Text(Vec<String>),
+    Image(Vec<u8>),
+    Unavailable(String),
+}
 struct OutlineRow {
     id: String,
     title: String,
     depth: usize,
     child_count: usize,
     closed: bool,
+}
+
+/// 在后台扫描文件夹。新请求会取消旧扫描，避免切换文件夹后显示过期结果。
+struct LibraryScanner {
+    jobs: Sender<(u64, Vec<PathBuf>, Vec<PathBuf>)>,
+    results: Receiver<(u64, Vec<PathBuf>, bool)>,
+    generation: Arc<AtomicU64>,
+    scanning: bool,
+    recent_updates: Vec<PathBuf>,
+}
+impl LibraryScanner {
+    fn spawn() -> Self {
+        let (jobs, job_rx) = mpsc::channel::<(u64, Vec<PathBuf>, Vec<PathBuf>)>();
+        let (result_tx, results) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&generation);
+        let _ = std::thread::Builder::new()
+            .name("library-scan".into())
+            .spawn(move || {
+                while let Ok((id, roots, recent)) = job_rx.recv() {
+                    let cancelled = || {
+                        worker_generation.load(Ordering::Relaxed) != id
+                    };
+                    let mut files: Vec<_> = recent.into_iter()
+                        .filter(|path| !cancelled() && path.is_file() && is_xmind_file(path))
+                        .collect();
+                    if cancelled() { continue; }
+                    if result_tx.send((id, files.clone(), false)).is_err() { break; }
+                    for path in discover_xmind_files_until(roots, cancelled) {
+                        if !files.contains(&path) {
+                            files.push(path);
+                        }
+                        if files.len() >= 200 { break; }
+                    }
+                    if worker_generation.load(Ordering::Relaxed) == id
+                        && result_tx.send((id, files, true)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        Self { jobs, results, generation, scanning: false, recent_updates: Vec::new() }
+    }
+    fn request(&mut self, roots: &[PathBuf], recent: &[PathBuf]) {
+        self.recent_updates.clear();
+        let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        let mut search_roots = vec![home.join("Desktop"), home.join("OneDrive/Desktop")];
+        search_roots.extend_from_slice(roots);
+        self.scanning = self.jobs.send((id, search_roots, recent.to_vec())).is_ok();
+    }
+    fn poll(&mut self) -> Option<Vec<PathBuf>> {
+        let mut latest = None;
+        while let Ok((id, files, complete)) = self.results.try_recv() {
+            if id == self.generation.load(Ordering::Relaxed) {
+                self.scanning = !complete;
+                latest = Some(files);
+            }
+        }
+        latest
+    }
 }
 fn clipboard_image_png(image: ClipboardImage) -> anyhow::Result<Vec<u8>> {
     let width = u32::try_from(image.width).context("截图宽度超出支持范围")?;
@@ -366,6 +434,26 @@ fn hex_decode(text: &str) -> Option<String> {
         .collect::<Option<Vec<_>>>()?;
     String::from_utf8(decoded).ok()
 }
+fn read_path_list(file: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(file)
+        .ok()
+        .into_iter()
+        .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+        .filter_map(|line| hex_decode(&line).map(PathBuf::from))
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
+}
+fn write_path_list(file: &Path, paths: &[PathBuf]) -> anyhow::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = paths
+        .iter()
+        .map(|path| hex_encode(&path.to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rust_xmind::document::atomic_write(file, text.as_bytes())
+}
 fn read_session(file: &Path) -> Option<SavedSession> {
     let text = std::fs::read_to_string(file).ok()?;
     let mut lines = text.lines();
@@ -500,6 +588,8 @@ pub struct MindApp {
     focus: Option<String>,
     editor: Option<(String, String)>,
     editor_focus: bool,
+    delete_target: Option<(String, usize)>,
+    paste_preview: Option<PastePreview>,
     pending: Option<Action>,
     allow_close: bool,
     error: Option<String>,
@@ -523,6 +613,11 @@ pub struct MindApp {
     recovery_dir: PathBuf,
     recover: Option<PathBuf>,
     recovered_from: Option<PathBuf>,
+    data_dir: PathBuf,
+    library_roots: Vec<PathBuf>,
+    library_filter: String,
+    recent_files: Vec<PathBuf>,
+    library_scanner: LibraryScanner,
     help: bool,
     preview: Option<PathBuf>,
     preview_frame: usize,
@@ -594,6 +689,13 @@ impl MindApp {
         ));
         let session_file = base.join("last-session.txt");
         let session_cache = std::fs::read_to_string(&session_file).unwrap_or_default();
+        let library_roots_file = base.join("library-folders.txt");
+        let recent_files_file = base.join("recent-files.txt");
+        let library_roots = read_path_list(&library_roots_file);
+        let recent_files = read_path_list(&recent_files_file)
+            .into_iter()
+            .take(16)
+            .collect::<Vec<_>>();
         let session = read_session(&session_file);
         let startup_path = path.or_else(|| {
             session
@@ -624,6 +726,8 @@ impl MindApp {
             focus: None,
             editor: None,
             editor_focus: false,
+            delete_target: None,
+            paste_preview: None,
             pending: None,
             allow_close: false,
             error: None,
@@ -636,7 +740,7 @@ impl MindApp {
             clipboard: None,
             branch_clipboard_version: None,
             drop_target: None,
-            files: library_files(),
+            files: Vec::new(),
             session_file,
             session_cache,
             last_session_write: Instant::now(),
@@ -645,10 +749,16 @@ impl MindApp {
             recovery_dir,
             recover,
             recovered_from: None,
+            data_dir: base,
+            library_roots,
+            library_filter: String::new(),
+            recent_files,
+            library_scanner: LibraryScanner::spawn(),
             help: false,
             preview: std::env::args().find_map(|a| a.strip_prefix("--preview=").map(PathBuf::from)),
             preview_frame: 0,
         };
+        app.library_scanner.request(&app.library_roots, &app.recent_files);
         if let Some(p) = startup_path {
             app.load(p)
         }
@@ -844,11 +954,7 @@ impl MindApp {
     }
     fn replace(&mut self, doc: Document, path: Option<PathBuf>, unsaved: bool) {
         self.clear_recovery();
-        if let Some(p) = path.as_ref() {
-            self.files.retain(|old| old != p);
-            self.files.insert(0, p.clone());
-            self.files.truncate(16);
-        }
+        let recent_path = path.clone();
         self.doc = doc;
         self.path = path;
         self.saved = if unsaved {
@@ -876,6 +982,57 @@ impl MindApp {
         self.rebuild();
         self.fit = true;
         self.status = "Tab 子主题 · Enter 同级 · 双击编辑 · 拖动调整结构".into();
+        if let Some(path) = recent_path {
+            self.remember_recent(path);
+        }
+    }
+    fn remember_recent(&mut self, path: PathBuf) {
+        if self.library_scanner.scanning {
+            self.library_scanner.recent_updates.retain(|old| old != &path);
+            self.library_scanner.recent_updates.insert(0, path.clone());
+            self.library_scanner.recent_updates.truncate(16);
+        }
+        self.recent_files.retain(|old| old != &path);
+        self.recent_files.insert(0, path.clone());
+        self.recent_files.truncate(16);
+        self.files.retain(|old| old != &path);
+        self.files.insert(0, path);
+        self.files.truncate(200);
+        if let Err(error) = write_path_list(&self.data_dir.join("recent-files.txt"), &self.recent_files) {
+            self.error = Some(format!("导图已打开，但最近打开记录暂时无法保存：{error}"));
+        }
+    }
+    fn add_library_root(&mut self, path: PathBuf) {
+        if !path.is_dir() {
+            self.status = "请选择一个有效文件夹".into();
+            return;
+        }
+        if self.library_roots.contains(&path) {
+            self.status = "这个文件夹已添加到本地导图".into();
+            return;
+        }
+        let mut roots = self.library_roots.clone();
+        roots.push(path);
+        match write_path_list(&self.data_dir.join("library-folders.txt"), &roots) {
+            Ok(()) => {
+                self.library_roots = roots;
+                self.library_scanner.request(&self.library_roots, &self.recent_files);
+                self.status = "已添加文件夹，正在查找导图".into();
+            }
+            Err(error) => self.error = Some(format!("无法保存导图文件夹：{error:#}")),
+        }
+    }
+    fn remove_library_root(&mut self, path: &Path) {
+        let mut roots = self.library_roots.clone();
+        roots.retain(|root| root != path);
+        match write_path_list(&self.data_dir.join("library-folders.txt"), &roots) {
+            Ok(()) => {
+                self.library_roots = roots;
+                self.library_scanner.request(&self.library_roots, &self.recent_files);
+                self.status = "已从本地导图列表移除文件夹".into();
+            }
+            Err(error) => self.error = Some(format!("无法更新导图文件夹：{error:#}")),
+        }
     }
     fn load(&mut self, p: PathBuf) {
         let ext = p
@@ -981,14 +1138,12 @@ impl MindApp {
                     self.saved = self.doc.xml().bytes();
                     self.path = Some(p.clone());
                     self.clear_recovery();
+                    self.remember_recent(p.clone());
                     self.status = if let Some(backup) = backup {
                         format!("已保存；原文件备份在 {}", backup.display())
                     } else {
                         format!("已保存到 {}", p.display())
                     };
-                    self.files.retain(|old| old != &p);
-                    self.files.insert(0, p);
-                    self.files.truncate(16);
                     true
                 }
                 Err(e) => {
@@ -1093,6 +1248,76 @@ impl MindApp {
             self.branch_clipboard_version = clipboard_version();
             self.status = "分支已复制，可在目标主题上按 Ctrl+V 粘贴".into();
         }
+    }
+    fn paste_clipboard(&mut self) {
+        let mut clipboard = None;
+        let branch_clipboard_is_current = if self.clipboard.is_none() {
+            false
+        } else {
+            #[cfg(target_os = "windows")]
+            {
+                if let (Some(ClipboardVersion::Windows(previous)), Some(current)) =
+                    (self.branch_clipboard_version, clipboard_win::seq_num())
+                {
+                    previous == current.get()
+                } else {
+                    clipboard = clipboard_snapshot();
+                    clipboard_versions_match(
+                        self.branch_clipboard_version,
+                        clipboard.as_ref().map(|snapshot| snapshot.version),
+                    )
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                clipboard = clipboard_snapshot();
+                clipboard_versions_match(
+                    self.branch_clipboard_version,
+                    clipboard.as_ref().map(|snapshot| snapshot.version),
+                )
+            }
+        };
+        if branch_clipboard_is_current {
+            self.paste_branch();
+            return;
+        }
+        let data = clipboard
+            .or_else(clipboard_snapshot)
+            .map(|snapshot| snapshot.data)
+            .unwrap_or(ClipboardData::Empty);
+        match data {
+            ClipboardData::Image(image) => match clipboard_image_png(image) {
+                Ok(png) => self.paste_image_topic(png),
+                Err(error) => self.error = Some(format!("无法粘贴截图：{error:#}")),
+            },
+            ClipboardData::Text(text) => match clipboard_text_topics(text) {
+                Ok(Some(lines)) => self.paste_text_topics(lines),
+                Ok(None) => self.paste_branch(),
+                Err(error) => self.error = Some(format!("无法粘贴文字：{error:#}")),
+            },
+            ClipboardData::Empty => self.paste_branch(),
+        }
+    }
+    fn preview_paste(&mut self) {
+        let branch_current = self.clipboard.is_some()
+            && clipboard_versions_match(self.branch_clipboard_version, clipboard_version());
+        let preview = if branch_current {
+            PastePreview::Branch
+        } else {
+            match clipboard_snapshot().map(|s| s.data) {
+                Some(ClipboardData::Image(image)) => match clipboard_image_png(image) {
+                    Ok(png) => PastePreview::Image(png),
+                    Err(error) => PastePreview::Unavailable(error.to_string()),
+                },
+                Some(ClipboardData::Text(text)) => match clipboard_text_topics(text) {
+                    Ok(Some(lines)) => PastePreview::Text(lines),
+                    Ok(None) => PastePreview::Unavailable("剪贴板没有可粘贴的文字".into()),
+                    Err(error) => PastePreview::Unavailable(error.to_string()),
+                },
+                _ => PastePreview::Unavailable("剪贴板没有可粘贴的内容".into()),
+            }
+        };
+        self.paste_preview = Some(preview);
     }
     fn paste_branch(&mut self) {
         let Some(clip) = self.clipboard.clone() else {
@@ -1241,7 +1466,33 @@ impl MindApp {
             return;
         }
         let id = self.selected.clone();
+        fn count(node: &rust_xmind::xml::Element) -> usize {
+            1 + topics(node, "attached").iter().map(|child| count(child)).sum::<usize>()
+        }
+        let count = self.doc.node(&id).map(count).unwrap_or(0);
+        if count >= 6 {
+            self.delete_target = Some((id, count));
+        } else {
+            self.delete_branch(id, count);
+        }
+    }
+    fn delete_branch(&mut self, id: String, count: usize) {
         self.change(|d| d.delete(&id));
+        if self.error.is_none() {
+            self.status = format!("已删除 {count} 个主题，可按 Ctrl+Z 撤销");
+        }
+    }
+    fn choose_images(&mut self) {
+        if !self.selected_is_attached() {
+            self.status = "请选择普通主题添加图片".into();
+            return;
+        }
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("图片", &["png", "jpg", "jpeg", "gif", "bmp"])
+            .pick_files()
+        {
+            self.add_image_files(self.selected.clone(), paths);
+        }
     }
     fn toggle(&mut self, id: String) {
         if !self.closed.remove(&id) {
@@ -1269,6 +1520,32 @@ impl MindApp {
                 let j = (i as isize + delta).clamp(0, kids.len() as isize - 1) as usize;
                 self.change(|d| d.move_node(&id, &parent, j));
             }
+        }
+    }
+    fn change_level(&mut self, indent: bool) {
+        let id = self.selected.clone();
+        let Some(parent) = self.doc.parent(&id) else { return };
+        let destination = if indent {
+            let Some(node) = self.doc.node(&parent) else { return };
+            let kids = topics(node, "attached");
+            let Some(index) = kids.iter().position(|n| n.attr("id") == Some(id.as_str())) else { return };
+            if index == 0 { return; }
+            kids[index - 1].attr("id").map(str::to_owned)
+        } else {
+            self.doc.parent(&parent)
+        };
+        let Some(destination) = destination else { return };
+        let index = if indent {
+            self.doc.node(&destination).map(|n| topics(n, "attached").len()).unwrap_or(0)
+        } else {
+            self.doc.node(&destination).and_then(|n| topics(n, "attached").iter()
+                .position(|child| child.attr("id") == Some(parent.as_str()))).map(|i| i + 1).unwrap_or(0)
+        };
+        self.change(|d| d.move_node(&id, &destination, index));
+        if self.error.is_none() {
+            self.closed.remove(&destination);
+            self.rebuild();
+            self.status = if indent { "已降低主题层级" } else { "已提升主题层级" }.into();
         }
     }
     fn search_results(&self) -> Vec<(String, String)> {
@@ -1368,7 +1645,7 @@ impl MindApp {
         }
     }
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.pending.is_some() || self.error.is_some() {
+        if self.pending.is_some() || self.error.is_some() || self.delete_target.is_some() || self.paste_preview.is_some() {
             return;
         }
         let ctrl = ctx.input(|i| i.modifiers.command);
@@ -1387,53 +1664,7 @@ impl MindApp {
                 self.copy_branch(true);
             }
             if !self.welcome && ctx.input(|i| i.key_pressed(Key::V)) {
-                let mut clipboard = None;
-                let branch_clipboard_is_current = if self.clipboard.is_none() {
-                    false
-                } else {
-                    #[cfg(target_os = "windows")]
-                    {
-                        if let (Some(ClipboardVersion::Windows(previous)), Some(current)) =
-                            (self.branch_clipboard_version, clipboard_win::seq_num())
-                        {
-                            previous == current.get()
-                        } else {
-                            clipboard = clipboard_snapshot();
-                            clipboard_versions_match(
-                                self.branch_clipboard_version,
-                                clipboard.as_ref().map(|snapshot| snapshot.version),
-                            )
-                        }
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        clipboard = clipboard_snapshot();
-                        clipboard_versions_match(
-                            self.branch_clipboard_version,
-                            clipboard.as_ref().map(|snapshot| snapshot.version),
-                        )
-                    }
-                };
-                if branch_clipboard_is_current {
-                    self.paste_branch();
-                } else {
-                    let data = clipboard
-                        .or_else(clipboard_snapshot)
-                        .map(|snapshot| snapshot.data)
-                        .unwrap_or(ClipboardData::Empty);
-                    match data {
-                        ClipboardData::Image(image) => match clipboard_image_png(image) {
-                            Ok(png) => self.paste_image_topic(png),
-                            Err(e) => self.error = Some(format!("无法粘贴截图：{e:#}")),
-                        },
-                        ClipboardData::Text(text) => match clipboard_text_topics(text) {
-                            Ok(Some(lines)) => self.paste_text_topics(lines),
-                            Ok(None) => self.paste_branch(),
-                            Err(e) => self.error = Some(format!("无法粘贴文字：{e:#}")),
-                        },
-                        ClipboardData::Empty => self.paste_branch(),
-                    }
-                }
+                self.paste_clipboard();
             }
             if ctx.input(|i| i.key_pressed(Key::O)) {
                 self.request(Action::Open)
@@ -1490,6 +1721,8 @@ impl MindApp {
     }
     fn modal(&self) -> bool {
         self.editor.is_some()
+            || self.delete_target.is_some()
+            || self.paste_preview.is_some()
             || self.pending.is_some()
             || self.error.is_some()
             || self.recover.is_some()
@@ -1504,6 +1737,9 @@ impl MindApp {
             )
             .show(ctx, |ui| {
                 ui.set_enabled(!self.modal());
+                let current_bytes = self.doc.xml().bytes();
+                let dirty = !self.welcome && current_bytes != self.saved;
+                let autosaved = dirty && current_bytes == self.autosaved;
                 ui.horizontal_centered(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
                     ui.painter().rect_filled(r, 11., ACCENT);
@@ -1540,15 +1776,19 @@ impl MindApp {
                                 RichText::new(format!(
                                     "{}{}",
                                     name,
-                                    if self.dirty() { "  ·" } else { "" }
+                                    if dirty { "  ·" } else { "" }
                                 ))
                                 .strong(),
                             );
                             ui.label(
-                                RichText::new(if self.dirty() {
-                                    "有未保存的修改"
+                                RichText::new(if dirty {
+                                    if autosaved {
+                                        "已自动暂存 · 尚未保存到文件"
+                                    } else {
+                                        "尚未保存到文件"
+                                    }
                                 } else {
-                                    "已保存 · 本地文件"
+                                    "已保存到本地文件"
                                 })
                                 .size(11.)
                                 .color(MUTED),
@@ -1621,23 +1861,94 @@ impl MindApp {
                         .color(MUTED)
                         .strong(),
                 );
-                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.library_filter)
+                            .hint_text("筛选导图名称…")
+                            .desired_width(118.),
+                    );
+                    if ui
+                        .small_button("＋ 文件夹")
+                        .on_hover_text("将其他位置的文件夹加入本地导图列表")
+                        .clicked()
+                    {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            self.add_library_root(folder);
+                        }
+                    }
+                });
+                if !self.library_roots.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for folder in self.library_roots.clone() {
+                            let label = folder
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| folder.to_string_lossy().into_owned());
+                            if ui
+                                .small_button(format!("文件夹：{label} ×"))
+                                .on_hover_text(format!("从列表移除：{}", folder.display()))
+                                .clicked()
+                            {
+                                self.remove_library_root(&folder);
+                                break;
+                            }
+                        }
+                    });
+                }
                 let files = self.files.clone();
+                let recent_paths = self.recent_files.clone();
                 ScrollArea::vertical().max_height(285.).show(ui, |ui| {
-                    for p in files {
+                    let filter = self.library_filter.to_lowercase();
+                    let matches_filter = |path: &PathBuf| {
+                        filter.is_empty()
+                            || path
+                                .file_name()
+                                .is_some_and(|name| {
+                                    name.to_string_lossy()
+                                        .to_lowercase()
+                                        .contains(filter.as_str())
+                                })
+                    };
+                    let recent = self
+                        .recent_files
+                        .iter()
+                        .filter(|path| files.contains(path) && matches_filter(path))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !recent.is_empty() {
+                        ui.label(RichText::new("最近打开").size(11.).color(MUTED));
+                        for p in &recent {
+                            let selected = self.path.as_ref() == Some(p);
+                            let name = p.file_stem().unwrap_or_default().to_string_lossy();
+                            let response = ui.add_sized(
+                                [186., 32.],
+                                SelectableLabel::new(selected, format!("◷   {name}")),
+                            );
+                            if response.on_hover_text(p.display().to_string()).clicked() {
+                                self.request(Action::Load(p.clone()));
+                            }
+                        }
+                    }
+                    ui.label(RichText::new("已找到的导图").size(11.).color(MUTED));
+                    if self.library_scanner.scanning {
+                        ui.label(RichText::new("正在查找导图…").size(11.).color(MUTED));
+                    }
+                    for p in files.into_iter().filter(|path| {
+                        !recent_paths.contains(path) && matches_filter(path)
+                    }) {
                         let selected = self.path.as_ref() == Some(&p);
                         let name = p.file_stem().unwrap_or_default().to_string_lossy();
                         let r = ui.add_sized(
-                            [186., 34.],
+                            [186., 32.],
                             SelectableLabel::new(selected, format!("◇   {name}")),
                         );
                         if r.on_hover_text(p.display().to_string()).clicked() {
                             self.request(Action::Load(p));
                         }
                     }
-                    if self.files.is_empty() {
+                    if !self.library_scanner.scanning && recent.is_empty() && self.files.iter().all(|path| !matches_filter(path)) {
                         ui.label(
-                            RichText::new("打开 .xmind、Markdown 或 OPML\n开始整理你的想法")
+                            RichText::new("没有匹配的文件。可打开导图，\n或添加存放导图的文件夹。")
                                 .size(12.)
                                 .color(MUTED),
                         );
@@ -1761,6 +2072,16 @@ impl MindApp {
                     }
                     if ui.button("编辑").on_hover_text("双击 / F2").clicked() {
                         self.start_edit()
+                    }
+                    if ui
+                        .button("粘贴")
+                        .on_hover_text("粘贴分支、文字或截图；文字会新建子主题，完成后可撤销")
+                        .clicked()
+                    {
+                        self.preview_paste();
+                    }
+                    if ui.button("添加图片…").clicked() {
+                        self.choose_images();
                     }
                     ui.separator();
                     if ui.selectable_label(!self.outline_mode, "画布").clicked() {
@@ -1936,6 +2257,7 @@ impl MindApp {
         });
     }
     fn outline(&mut self, ui: &mut Ui) {
+        ui.set_enabled(!self.modal());
         let total_rows = self.outline_rows.len();
         ui.horizontal(|ui| {
             ui.label(RichText::new("主题大纲").size(18.).strong());
@@ -1944,6 +2266,14 @@ impl MindApp {
                     .size(12.)
                     .color(MUTED),
             );
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.set_enabled(!self.modal());
+            if ui.button("上移").clicked() { self.move_order(-1); }
+            if ui.button("下移").clicked() { self.move_order(1); }
+            if ui.button("降低层级").clicked() { self.change_level(true); }
+            if ui.button("提升层级").clicked() { self.change_level(false); }
         });
         ui.separator();
         let mut toggle_id = None;
@@ -2028,10 +2358,7 @@ impl MindApp {
                     viewport.size() / 2. - vec2(n.rect.x + n.rect.w / 2., n.rect.cy()) * self.zoom;
             }
         }
-        let blocked = self.editor.is_some()
-            || self.pending.is_some()
-            || self.error.is_some()
-            || self.recover.is_some();
+        let blocked = self.modal();
         if !blocked {
             // egui/winit reports Ctrl+wheel as Event::Zoom, not as raw_scroll_delta.
             // Node widgets overlap this full-canvas response, so use the pointer position
@@ -2402,7 +2729,9 @@ impl MindApp {
         if edit {
             self.start_edit()
         }
-        if let Some(drag) = self.drag.clone() {
+        if blocked {
+            self.drag = None;
+        } else if let Some(drag) = self.drag.clone() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             if let Some(pos) = pointer {
                 painter.text(
@@ -2437,6 +2766,52 @@ impl MindApp {
         }
     }
     fn dialogs(&mut self, ctx: &Context) {
+        if let Some((id, count)) = self.delete_target.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            Window::new("删除分支？").collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                    ui.label(format!("将删除主题及其 {} 个子主题。删除后可撤销。", count.saturating_sub(1)));
+                    ui.horizontal(|ui| {
+                        if ui.button("删除").clicked() { confirm = true; }
+                        if ui.button("取消").clicked() { cancel = true; }
+                    });
+                });
+            if confirm || cancel {
+                self.delete_target = None;
+                if confirm { self.delete_branch(id, count); }
+            }
+        }
+        if let Some(preview) = self.paste_preview.as_ref() {
+            let mut confirm = false;
+            let mut cancel = false;
+            let available = !matches!(preview, PastePreview::Unavailable(_));
+            let message = match preview {
+                PastePreview::Branch => "将粘贴一条完整分支".to_owned(),
+                PastePreview::Text(lines) => format!("将创建 {} 个子主题", lines.len()),
+                PastePreview::Image(_) => "将截图放入新子主题".to_owned(),
+                PastePreview::Unavailable(message) => message.clone(),
+            };
+            Window::new("粘贴预览").collapsible(false).resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                    ui.label(message);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(available, Button::new("粘贴")).clicked() { confirm = true; }
+                        if ui.button("取消").clicked() { cancel = true; }
+                    });
+                });
+            if confirm || cancel {
+                let preview = self.paste_preview.take();
+                if confirm {
+                    match preview {
+                        Some(PastePreview::Branch) => self.paste_branch(),
+                        Some(PastePreview::Text(lines)) => self.paste_text_topics(lines),
+                        Some(PastePreview::Image(png)) => self.paste_image_topic(png),
+                        _ => {}
+                    }
+                }
+            }
+        }
         if self.editor.is_some() {
             let mut apply = false;
             let mut cancel = false;
@@ -2569,12 +2944,22 @@ impl MindApp {
             }
         }
         if self.help {
-            Window::new("让思路流动起来").open(&mut self.help).collapsible(false).default_width(460.).show(ctx,|ui|{for (k,v) in [("Tab / Enter","添加子主题 / 同级主题"),("双击 / F2","编辑主题，Enter 换行，Ctrl+Enter 完成"),("Delete","删除选中主题及子树"),("拖动主题","中央改父级，上下边缘调整顺序"),("Alt+↑ / Alt+↓","同级主题上移 / 下移"),("Space / + − 圆钮","折叠或展开分支"),("拖动空白 / Ctrl+滚轮","平移画布 / 缩放"),("Ctrl+0 / Ctrl+F","适应窗口 / 搜索主题"),("Ctrl+Z / Ctrl+Y","撤销 / 重做"),("Ctrl+C / X / V","复制、剪切分支；Ctrl+V 可粘贴文字或截图，各自新建子主题"),("Ctrl+S / Ctrl+Shift+S","保存 / 另存为（覆盖前自动备份）"),("Ctrl+N / Ctrl+O","新建 / 打开")]{ui.horizontal(|ui|{ui.add_sized([170.,22.],Label::new(RichText::new(k).strong()));ui.label(v);});}ui.separator();ui.label("支持 XMind 8 单画布文件。节点右键菜单可复制、剪切和粘贴整条分支；画布上按 Ctrl+V 可粘贴文字生成子主题、把截图新建为带图的子主题，也可将 PNG/JPG/GIF/BMP 拖到主题添加图片；覆盖保存前在同目录创建备份；下次启动恢复最近文件、缩放和折叠状态。Ctrl+滚轮缩放（也可直接滚轮），并以鼠标位置为缩放中心。PNG 导出包含整张导图，自动展开所有分支。概要与外框覆盖的主题需保持连续。");});
+            Window::new("让思路流动起来").open(&mut self.help).collapsible(false).default_width(460.).show(ctx,|ui|{for (k,v) in [("Tab / Enter","添加子主题 / 同级主题"),("双击 / F2","编辑主题，Enter 换行，Ctrl+Enter 完成"),("Delete","删除选中主题及子树"),("拖动主题","中央改父级，上下边缘调整顺序"),("Alt+↑ / Alt+↓","同级主题上移 / 下移"),("Space / + − 圆钮","折叠或展开分支"),("拖动空白 / Ctrl+滚轮","平移画布 / 缩放"),("Ctrl+0 / Ctrl+F","适应窗口 / 搜索主题"),("Ctrl+Z / Ctrl+Y","撤销 / 重做"),("Ctrl+C / X / V","复制、剪切分支；Ctrl+V 可粘贴文字或截图，各自新建子主题"),("Ctrl+S / Ctrl+Shift+S","保存 / 另存为（覆盖前自动备份）"),("Ctrl+N / Ctrl+O","新建 / 打开")]{ui.horizontal(|ui|{ui.add_sized([170.,22.],Label::new(RichText::new(k).strong()));ui.label(v);});}ui.separator();ui.label("支持 XMind 8 单画布文件。节点右键菜单可复制、剪切和粘贴整条分支；工具栏“粘贴”也可处理文字、截图或本软件复制的分支；将 PNG/JPG/GIF/BMP 拖到主题可添加图片。覆盖保存前在同目录创建备份；下次启动恢复最近文件、缩放和折叠状态。Ctrl+滚轮缩放（也可直接滚轮），并以鼠标位置为缩放中心。PNG 导出包含整张导图，自动展开所有分支。概要与外框覆盖的主题需保持连续。侧栏可筛选导图并添加常用文件夹；顶部会区分自动暂存和保存到文件。");});
         }
     }
 }
 impl eframe::App for MindApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if let Some(mut files) = self.library_scanner.poll() {
+            // 扫描期间打开或保存的文件也应保留在最近列表。
+            for path in self.library_scanner.recent_updates.iter().rev() {
+                files.retain(|old| old != path);
+                files.insert(0, path.clone());
+            }
+            files.truncate(200);
+            self.files = files;
+            ctx.request_repaint();
+        }
         // 先收后台解码结果，本帧绘制就能直接用上，少等一帧。
         self.poll_image_results(ctx);
         if let Some(path) = self.preview.clone() {
@@ -2600,7 +2985,13 @@ impl eframe::App for MindApp {
             }
             ctx.request_repaint();
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.delete_target.is_some() || self.paste_preview.is_some())
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.delete_target = None;
+            self.paste_preview = None;
+        } else if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             self.commit_editor();
             if self.dirty() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -2657,7 +3048,7 @@ impl eframe::App for MindApp {
             });
         self.dialogs(ctx);
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.modal() {
             self.handle_dropped_files(dropped);
             self.drop_target = None;
         }
@@ -2666,14 +3057,15 @@ impl eframe::App for MindApp {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
-fn library_files() -> Vec<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    discover_xmind_files([home.join("Desktop"), home.join("OneDrive/Desktop")])
+#[cfg(test)]
+fn discover_xmind_files(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    discover_xmind_files_until(roots, || false)
 }
 
-fn discover_xmind_files(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+fn discover_xmind_files_until(
+    roots: impl IntoIterator<Item = PathBuf>,
+    cancelled: impl Fn() -> bool,
+) -> Vec<PathBuf> {
     const MAX_DEPTH: usize = 8;
     const MAX_FILES: usize = 200;
 
@@ -2684,6 +3076,7 @@ fn discover_xmind_files(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf
     let mut files = Vec::new();
 
     while let Some((dir, depth)) = pending.pop() {
+        if cancelled() { break; }
         if depth > MAX_DEPTH || files.len() >= MAX_FILES {
             break;
         }
@@ -2691,6 +3084,7 @@ fn discover_xmind_files(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf
             continue;
         };
         for entry in entries.flatten() {
+            if cancelled() { break; }
             if files.len() >= MAX_FILES {
                 break;
             }

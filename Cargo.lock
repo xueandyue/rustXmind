@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "rust-xmind"
-version = "0.1.7"
+version = "0.1.9"
 dependencies = [
  "ab_glyph",
  "anyhow",
