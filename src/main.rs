@@ -1,6 +1,10 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
+#[cfg(target_os = "macos")]
+mod macos;
 fn main() {
+    #[cfg(target_os = "macos")]
+    let _observer = macos::observe_launch();
     let font = match rust_xmind::layout::Typography::load() {
         Ok(f) => f,
         Err(e) => {

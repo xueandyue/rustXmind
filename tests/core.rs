@@ -319,7 +319,7 @@ fn attachments_use_the_cheapest_compression_that_still_shrinks_them() {
         "{methods:?}"
     );
 
-    // 自动暂存跳过重解析，但写出来的文件仍必须是合法归档。
+    // 旧版自动暂存接口也必须写出可重新打开的归档。
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("autosave.xmind");
     d.save_unchecked_for_autosave(&path).unwrap();

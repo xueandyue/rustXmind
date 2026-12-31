@@ -93,15 +93,22 @@ pub struct Typography {
 }
 impl Typography {
     pub fn load() -> anyhow::Result<Self> {
-        let base = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".into());
-        for name in ["msyh.ttc", "simhei.ttf", "arial.ttf"] {
-            if let Ok(bytes) = std::fs::read(format!("{base}/Fonts/{name}")) {
-                if let Ok(font) = FontArc::try_from_vec(bytes.clone()) {
+        for path in crate::platform::fonts() {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if let Ok(font) = FontArc::try_from_vec(bytes.clone()) {
+                if font.glyph_id('A').0 != 0
+                    && (font.glyph_id('中').0 != 0
+                        || (cfg!(windows) && path.ends_with("arial.ttf")))
+                {
                     return Ok(Self { bytes, font });
                 }
             }
         }
-        anyhow::bail!("找不到 Windows 字体")
+        anyhow::bail!(
+            "没有可用的中文字体。请安装中文字体，或通过 RUSTXMIND_FONT 指定 TTF / TTC 文件。"
+        )
     }
     pub fn scale(&self, size: f32) -> f32 {
         size * self.font.height_unscaled() / self.font.units_per_em().unwrap_or(2048.)
@@ -163,8 +170,9 @@ fn measure<'a>(
         .elements()
         .filter(|element| element.local() == "img")
         .filter_map(|i| i.attr("xhtml:src").or_else(|| i.attr("src")))
+        .filter(|src| crate::document::is_embedded_image(src))
         .filter_map(|src| {
-            let path = src.trim_start_matches("xap:");
+            let (path, _) = crate::document::resolve_asset(doc.entries(), src.trim());
             let b = doc.entries().get(path)?;
             let dimensions = image::ImageReader::new(Cursor::new(b.as_slice()))
                 .with_guessed_format()
@@ -278,7 +286,7 @@ fn place(
         branch,
         depth,
         images,
-        child_count: topics(t.e, "attached").len(),
+        child_count: topics(t.e, "attached").len() + topics(t.e, "detached").len(),
         summary: false,
     });
     let ch =
@@ -297,10 +305,25 @@ fn place(
         let rect = place(c, target.0, cy, depth + 1, b, out, doc, font, closed);
         boxes.push(rect);
         all = all.union(rect);
-        cy += c.total + 28.;
+        // A subtree can extend below its nominal height through a summary
+        // or a detached branch. Start the next sibling below its actual bounds.
+        cy = (cy + c.total).max(rect.bottom()) + 28.;
     }
     if !t.kids.is_empty() {
-        for g in groups(t.e) {
+        let mut ordered = groups(t.e);
+        // Boundary order also identifies boundaries without an id. Sort only
+        // the summary suffix by the first member's vertical position.
+        let first_summary = ordered.partition_point(|g| g.kind == "boundary");
+        ordered[first_summary..].sort_by_key(|g| {
+            t.kids
+                .iter()
+                .position(|c| c.e.attr("id") == g.members.first().map(String::as_str))
+                .unwrap_or(usize::MAX)
+        });
+        // Keep tall summaries clear of longer neighbouring subtrees.
+        let summary_column = all.right() + 56.;
+        let mut summary_floor = y;
+        for (group_index, g) in ordered.into_iter().enumerate() {
             let members: Vec<Box2> = t
                 .kids
                 .iter()
@@ -321,7 +344,11 @@ fn place(
                 if g.kind == "boundary" {
                     let label =
                         t.e.child("boundaries")
-                            .and_then(|b| b.elements().find(|e| e.attr("id") == Some(&g.id)))
+                            .and_then(|b| {
+                                b.elements()
+                                    .filter(|e| e.local() == "boundary")
+                                    .nth(group_index)
+                            })
                             .map(title)
                             .unwrap_or_default();
                     out.decorations.push(Decoration {
@@ -334,10 +361,11 @@ fn place(
                 } else if let Some(id) = g.summary {
                     if let Some(e) = doc.node(&id) {
                         let st = measure(e, depth + 1, doc, font, closed);
-                        let sx = bounds.right() + 46.;
-                        let sy = bounds.cy() - st.total / 2.;
+                        let sx = summary_column.max(bounds.right() + 46.);
+                        let sy = (bounds.cy() - st.total / 2.).max(summary_floor);
                         let start = out.nodes.len();
                         let sr = place(&st, sx, sy, depth + 1, branch, out, doc, font, closed);
+                        summary_floor = sr.bottom() + 28.;
                         out.nodes[start].summary = true;
                         out.decorations.push(Decoration {
                             rect: bounds,
@@ -347,7 +375,7 @@ fn place(
                         });
                         out.edges.push(Edge {
                             from: (bounds.right() + 24., bounds.cy()),
-                            to: (sx, sr.cy()),
+                            to: (sx, out.nodes[start].rect.cy()),
                             branch,
                         });
                         all = all.union(sr)
@@ -356,10 +384,38 @@ fn place(
             }
         }
     }
+    // Detached topics are separate roots: include their complete subtrees
+    // in the bounds without drawing a parent edge.
+    if !closed.contains(t.e.attr("id").unwrap_or("")) {
+        for (i, floating) in topics(t.e, "detached").into_iter().enumerate() {
+            let tree = measure(floating, depth + 1, doc, font, closed);
+            let rect = place(
+                &tree,
+                x,
+                all.bottom() + 48.,
+                depth + 1,
+                (branch + i + 1) % COLORS.len(),
+                out,
+                doc,
+                font,
+                closed,
+            );
+            all = all.union(rect);
+        }
+    }
     all
 }
 pub fn compute(doc: &Document, font: &Typography, closed: &HashSet<String>) -> Layout {
-    let t = measure(doc.root(), 0, doc, font, closed);
+    compute_branch(doc, font, closed, doc.root())
+}
+
+pub fn compute_branch(
+    doc: &Document,
+    font: &Typography,
+    closed: &HashSet<String>,
+    root: &crate::xml::Element,
+) -> Layout {
+    let t = measure(root, 0, doc, font, closed);
     let mut out = Layout::default();
     out.bounds = place(&t, 0., 0., 0, 0, &mut out, doc, font, closed).expand(36.);
     out

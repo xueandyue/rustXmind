@@ -15,6 +15,13 @@ struct OutlineNode {
     children: Vec<OutlineNode>,
 }
 
+fn fallback_name(name: &str) -> String {
+    if name.trim().is_empty() {
+        "导入的大纲".into()
+    } else {
+        name.to_owned()
+    }
+}
 fn create_document(root_title: &str, roots: &[OutlineNode]) -> Result<Document> {
     fn build_topic(node: &OutlineNode) -> Element {
         let mut topic = Element::new("topic");
@@ -35,11 +42,6 @@ fn create_document(root_title: &str, roots: &[OutlineNode]) -> Result<Document> 
 
     let mut doc = Document::blank();
     let root = doc.root_id();
-    let root_title = if root_title.trim().is_empty() {
-        "导入的大纲"
-    } else {
-        root_title.trim()
-    };
     doc.rename(&root, root_title.to_owned())?;
     let subtrees = roots.iter().map(build_topic).collect();
     doc.append_topic_subtrees(&root, subtrees)?;
@@ -71,10 +73,9 @@ fn push_node(
     {
         finish_node(stack, roots);
     }
-    let depth = stack
-        .last()
-        .map(|(parent_depth, _)| requested_depth.min(parent_depth + 1))
-        .unwrap_or(0);
+    // Compare source levels even when a heading skips a level. Actual nesting
+    // comes from the stack itself, so no placeholder topics are needed.
+    let depth = requested_depth;
     stack.push((
         depth,
         OutlineNode {
@@ -189,16 +190,24 @@ fn unescape_markdown(text: &str) -> String {
             continue;
         }
 
-        let entity = [
-            ("&#32;", ' '),
-            ("&#9;", '\t'),
-            ("&#96;", '`'),
-            ("&lt;", '<'),
-            ("&gt;", '>'),
-            ("&amp;", '&'),
-        ]
-        .into_iter()
-        .find(|(entity, _)| rest.starts_with(entity));
+        // 只解码导出器使用的空白字符，保留用户输入的其他实体。
+        if let Some(numeric) = rest.strip_prefix("&#") {
+            if let Some(end) = numeric.as_bytes().iter().take(8).position(|&c| c == b';') {
+                if let Some(c) = numeric[..end]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|c| c.is_whitespace())
+                {
+                    unescaped.push(c);
+                    index += end + 3;
+                    continue;
+                }
+            }
+        }
+        let entity = [("&#96;", '`'), ("&lt;", '<'), ("&gt;", '>'), ("&amp;", '&')]
+            .into_iter()
+            .find(|(entity, _)| rest.starts_with(entity));
         if let Some((entity, decoded)) = entity {
             unescaped.push(decoded);
             index += entity.len();
@@ -251,7 +260,10 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
     let mut pending_text = String::new();
     let mut pending_indented = false;
     let mut heading_context = None;
-    let mut list_context = None;
+    let mut pending_columns = 0;
+    // List ancestors survive headings and nested lists until indentation retreats.
+    // Each entry stores the list indent, logical level and enclosing heading.
+    let mut lists: Vec<(usize, usize, Option<usize>)> = Vec::new();
     let mut count = 0;
     for line in text.lines().map(|line| line.trim_start_matches('\u{feff}')) {
         if line.trim().is_empty() {
@@ -265,6 +277,7 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
             continue;
         }
         if let Some((depth, title)) = markdown_heading(line) {
+            let columns = leading_indent_columns(line);
             flush_pending_text(
                 &mut pending_text,
                 &mut pending_indented,
@@ -272,17 +285,18 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
                 &mut roots,
                 &mut count,
             )?;
-            let requested_depth = match list_context {
-                Some((list_depth, list_indent))
-                    if leading_indent_columns(line) >= (list_indent + 1) * 2 =>
-                {
-                    list_depth + 1 + depth
+            while lists
+                .last()
+                .is_some_and(|(indent, _, _)| columns < (indent + 1) * 2)
+            {
+                let (_, level, _) = lists.pop().unwrap();
+                while stack.last().is_some_and(|(d, _)| *d >= level) {
+                    finish_node(&mut stack, &mut roots);
                 }
-                _ => {
-                    list_context = None;
-                    depth
-                }
-            };
+            }
+            let requested_depth = lists
+                .last()
+                .map_or(depth, |(_, parent, _)| parent + 1 + depth);
             heading_context = Some(push_node(
                 &mut stack,
                 &mut roots,
@@ -293,6 +307,9 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
             continue;
         }
         if let Some((indent, title)) = markdown_list_item(line) {
+            while lists.last().is_some_and(|(parent, _, _)| indent <= *parent) {
+                heading_context = lists.pop().unwrap().2;
+            }
             flush_pending_text(
                 &mut pending_text,
                 &mut pending_indented,
@@ -300,9 +317,15 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
                 &mut roots,
                 &mut count,
             )?;
+            // The first paragraph can also be a parent, but only while
+            // the list remains indented below it.
+            let plain_parent =
+                indent > 0 && lists.is_empty() && heading_context.is_none() && !stack.is_empty();
+            // Any increase in indentation opens one list level, including
+            // four-space lists and lists following a skipped heading level.
             let requested_depth = heading_context
-                .map(|depth| depth + 1 + indent)
-                .unwrap_or(indent);
+                .max(lists.last().map(|(_, level, _)| *level))
+                .map_or(usize::from(plain_parent), |level| level + 1);
             let list_depth = push_node(
                 &mut stack,
                 &mut roots,
@@ -310,13 +333,23 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
                 unescape_markdown(title),
                 &mut count,
             )?;
-            list_context = Some((list_depth, indent));
+            lists.push((indent, list_depth, heading_context));
             continue;
         }
         if let Some(depth) = markdown_setext_heading(line) {
             if !pending_text.is_empty() {
                 let heading = unescape_markdown(&pending_text.replace('\n', " "));
-                let requested_depth = if pending_indented {
+                while lists.last().is_some_and(|(indent, _, _)| {
+                    !pending_indented || pending_columns < (indent + 1) * 2
+                }) {
+                    let (_, level, _) = lists.pop().unwrap();
+                    while stack.last().is_some_and(|(d, _)| *d >= level) {
+                        finish_node(&mut stack, &mut roots);
+                    }
+                }
+                let requested_depth = if let Some((_, parent, _)) = lists.last() {
+                    parent + 1 + depth
+                } else if pending_indented {
                     stack
                         .last()
                         .map(|(parent_depth, _)| parent_depth + 1)
@@ -338,6 +371,7 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
             continue;
         }
         if pending_text.is_empty() {
+            pending_columns = leading_indent_columns(line);
             pending_indented = line.chars().next().is_some_and(char::is_whitespace);
         } else if !line.chars().next().is_some_and(char::is_whitespace) {
             pending_indented = false;
@@ -362,7 +396,7 @@ pub fn markdown(text: &str, fallback_title: &str) -> Result<Document> {
         let root = roots.pop().unwrap();
         (root.title, root.children)
     } else {
-        (fallback_title.to_owned(), roots)
+        (fallback_name(fallback_title), roots)
     };
     create_document(&root_title, &children)
 }
@@ -418,6 +452,6 @@ pub fn opml(text: &str, fallback_title: &str) -> Result<Document> {
         .and_then(|head| head.child("title"))
         .map(Element::text)
         .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| fallback_title.to_owned());
+        .unwrap_or_else(|| fallback_name(fallback_title));
     create_document(&title, &nodes)
 }

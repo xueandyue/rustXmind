@@ -1,0 +1,49 @@
+name: Desktop builds
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable test --locked
+      - run: cargo +stable build --release --locked --bin rust-xmind
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustXmind-Windows-x64
+          path: target/release/rust-xmind.exe
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo test --locked --no-run --target x86_64-apple-darwin
+      - run: bash scripts/build_macos.sh universal
+      - name: Check startup and render the demo
+        timeout-minutes: 2
+        run: |
+          export RUSTXMIND_DATA_DIR="$RUNNER_TEMP/rustxmind-smoke"
+          dist/macos/universal/RustXmind.app/Contents/MacOS/RustXmind --preview="$RUNNER_TEMP/preview.png"
+          test -s "$RUNNER_TEMP/preview.png"
+      - run: bash scripts/build_macos.sh arm64
+      - run: bash scripts/build_macos.sh x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustXmind-macOS
+          path: |
+            dist/macos/*/*.dmg
+            dist/macos/*/*.sha256
+          if-no-files-found: error

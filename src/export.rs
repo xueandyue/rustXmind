@@ -12,8 +12,8 @@ fn escape_outline_continuation(line: &str) -> String {
     let text = &line[indent..];
     let bytes = text.as_bytes();
     let hashes = bytes.iter().take_while(|byte| **byte == b'#').count();
-    let heading =
-        (1..=6).contains(&hashes) && (hashes == bytes.len() || bytes[hashes].is_ascii_whitespace());
+    let heading = (1..=6).contains(&hashes)
+        && (hashes == bytes.len() || text[hashes..].starts_with(char::is_whitespace));
     let bullet = bytes.len() >= 2
         && matches!(bytes[0], b'-' | b'*' | b'+')
         && bytes[1].is_ascii_whitespace();
@@ -52,19 +52,19 @@ fn encode_edge_whitespace(line: &str) -> String {
             match ch {
                 ' ' => out.push_str("&#32;"),
                 '\t' => out.push_str("&#9;"),
-                _ => out.push(ch),
+                _ => out.push_str(&format!("&#{};", ch as u32)),
             }
         }
     }
     // A whitespace-only line would read back as a blank line and split the title, so
     // encode all of it; otherwise the risk is limited to the two edge runs.
-    if line.trim_matches([' ', '\t']).is_empty() {
+    if line.trim().is_empty() {
         let mut out = String::new();
         encode(line, &mut out);
         return out;
     }
-    let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
-    let trailing = line.len() - line.trim_end_matches([' ', '\t']).len();
+    let leading = line.len() - line.trim_start().len();
+    let trailing = line.len() - line.trim_end().len();
     if leading == 0 && trailing == 0 {
         return line.to_owned();
     }
@@ -88,6 +88,13 @@ pub fn markdown(doc: &Document) -> String {
             .replace('[', "\\[")
             .replace(']', "\\]")
             .replace(char::from(96), "&#96;");
+        // 空行会结束 Markdown 列表，用实体保留标题中的空行和边界换行。
+        let safe = safe.replace('\r', "&#13;");
+        let safe = if safe.starts_with('\n') || safe.ends_with('\n') || safe.contains("\n\n") {
+            safe.replace('\n', "&#10;")
+        } else {
+            safe
+        };
         let mut lines = safe.split('\n');
         s.push_str(&format!(
             "{}- {}\n",

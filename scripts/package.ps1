@@ -66,7 +66,7 @@ try {
         ) | Out-Null
     }
 
-    foreach ($folder in @('src', 'tests', 'scripts', 'docs', 'installer', 'dist', 'assets', 'vendor')) {
+    foreach ($folder in @('.github', 'src', 'tests', 'scripts', 'docs', 'installer', 'dist', 'assets', 'vendor')) {
         $folderPath = Join-Path $root $folder
         if (-not (Test-Path -LiteralPath $folderPath -PathType Container)) { continue }
         foreach ($file in Get-ChildItem -LiteralPath $folderPath -File -Recurse -Force) {

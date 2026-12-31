@@ -1,6 +1,6 @@
 [package]
 name = "rust-xmind"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2021"
 default-run = "rust-xmind"
 
@@ -13,11 +13,18 @@ xml-rs = "=0.8.28"
 anyhow = "=1.0.104"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 ab_glyph = "=0.2.32"
+percent-encoding = "=2.3.2"
+same-file = "=1.0.6"
 tempfile = "=3.27.0"
 encoding_rs = { version = "=0.8.35", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-win = "=5.4.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.3"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSURL", "NSString"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem"] }
 
 [patch.crates-io]
 egui = { path = "vendor/egui" }
