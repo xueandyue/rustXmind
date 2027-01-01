@@ -1,0 +1,37 @@
+name: Bug report · 问题反馈
+description: Report unexpected behavior with a safe reproduction.
+body:
+  - type: markdown
+    attributes:
+      value: "Please remove personal data. 请勿上传私人导图。For security issues follow SECURITY.md."
+  - type: input
+    id: environment
+    attributes:
+      label: RustXmind version, OS and CPU · 版本、系统与架构
+      placeholder: 0.2.0 / Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact · 影响范围
+      options:
+        - Save, recovery or lost data
+        - Attachments or links
+        - Import, export or file compatibility
+        - Editor, display or other
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: File format and steps · 文件格式与复现步骤
+      description: Use a public example or a new blank document.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior · 预期与实际结果
+    validations:
+      required: true

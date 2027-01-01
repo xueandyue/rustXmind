@@ -1,5 +1,10 @@
 /target/
 /dist/
+/release/
+/examples/**/*.xmind
+!/examples/quick-start.xmind
+!/examples/project-planning.xmind
+!/examples/knowledge-map.xmind
 /work/
 *.tmp
 
@@ -11,3 +16,14 @@
 # Local acceptance manifest may contain personal XMind filenames.
 /docs/verify-files.local.tsv
 /docs/界面预览.local.png
+/docs/*.local.*
+/docs/真实文件测试.tsv
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+*.key
+__pycache__/
+.DS_Store
+Thumbs.db

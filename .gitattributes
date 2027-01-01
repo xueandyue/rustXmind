@@ -1,0 +1,8 @@
+* text=auto
+*.sh text eol=lf
+*.xmind binary
+*.png binary
+*.ps1 text eol=crlf
+*.nsi text eol=crlf
+THIRD_PARTY_LICENSES.txt text eol=lf
+examples/*.md text eol=lf

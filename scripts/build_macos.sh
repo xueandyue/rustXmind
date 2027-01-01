@@ -42,6 +42,9 @@ for n in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$contents/Resources/RustXmind.icns"
 sed "s/@VERSION@/$version/g" installer/Info.plist > "$contents/Info.plist"
+cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.txt "$contents/Resources/"
+mkdir -p "$contents/Resources/vendor"
+cp vendor/PATCHES.md "$contents/Resources/vendor/PATCHES.md"
 plutil -lint "$contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

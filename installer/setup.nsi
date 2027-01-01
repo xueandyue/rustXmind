@@ -1,5 +1,6 @@
 ﻿; Build: makensis /DOUTPUT_FILE=<absolute path> setup.nsi
 Unicode true
+AllowSkipFiles off
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
@@ -51,43 +52,109 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "RustXmind"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 Var Portable
 Var Params
+!define STAGE "$PLUGINSDIR\payload"
+!ifndef APP_BINARY
+  !define APP_BINARY "..\dist\rust-xmind.exe"
+!endif
+!ifndef TRANSACTION_EXE
+  !define TRANSACTION_EXE "..\dist\InstallTransaction.exe"
+!endif
+Var Mode
+Var CleanupOnly
+Var Operation
+
+; Use the same helper for the installer and its separately embedded uninstaller.
+!macro RunTransaction ACTION
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=InstallTransaction.exe "${TRANSACTION_EXE}"
+  ClearErrors
+  ExecWait '"$PLUGINSDIR\InstallTransaction.exe" ${ACTION} "$INSTDIR" "${STAGE}" "${APP_VERSION}" "$Mode"' $0
+  IfErrors transaction_failed
+  StrCmp $0 0 transaction_done
+  StrCmp $0 3 recovery_needed
+  StrCmp $0 4 cleanup_needed
+  StrCmp $0 5 cleanup_blocked
+ transaction_failed:
+  MessageBox MB_ICONSTOP "操作未完成，请检查安装目录、文件归属和占用情况。若注册表归属标记缺失或受管值冲突，请从可信备份恢复原注册信息后重试，勿手工补写标记。请保留未完成的备份。" /SD IDOK
+  SetErrorLevel 2
+  Abort
+ recovery_needed:
+  MessageBox MB_ICONSTOP "恢复时出现冲突。请保留 .rustxmind-rollback 目录并核对其中的原文件。" /SD IDOK
+  SetErrorLevel 3
+  Abort
+ cleanup_needed:
+  MessageBox MB_ICONEXCLAMATION "操作已完成，但备份尚未清理。关闭占用文件的程序后，用安装包的 /CLEANUP 选项重试清理。" /SD IDOK
+  SetErrorLevel 4
+  Abort
+ cleanup_blocked:
+  MessageBox MB_ICONSTOP "未能完成备份清理。请检查占用情况并使用 /CLEANUP 重试。请勿手动删除备份。" /SD IDOK
+  SetErrorLevel 5
+  Abort
+ transaction_done:
+!macroend
+
 Section "RustXmind" SEC_APP
-  SetOutPath "$INSTDIR"
-  File "..\dist\rust-xmind.exe"
-  File /oname=README.md "..\README.md"
-  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  SectionIn RO
+  StrCmp $CleanupOnly 1 staged
+  InitPluginsDir
+  ClearErrors
+  SetOutPath "${STAGE}\RustXmind-docs"
+  IfErrors stage_failed
+  File "..\installer\package\README.md"
+  File "..\installer\package\README.zh-CN.md"
+  File "..\LICENSE"
+  File "..\THIRD_PARTY_NOTICES.md"
+  File "..\THIRD_PARTY_LICENSES.txt"
+  SetOutPath "${STAGE}\RustXmind-docs\vendor"
+  File "..\vendor\PATCHES.md"
+  SetOutPath "${STAGE}"
+  File /oname=rust-xmind.exe "${APP_BINARY}"
+  WriteUninstaller "${STAGE}\Uninstall.exe"
+  IfErrors stage_failed
+  StrCpy $Mode "normal"
   ${If} $Portable == "1"
-    FileOpen $0 "$INSTDIR\portable.flag" w
+    StrCpy $Mode "portable"
+    FileOpen $0 "${STAGE}\portable.flag" w
+    IfErrors stage_failed
     FileWrite $0 "Portable install: no registry or shortcuts."
     FileClose $0
+    IfErrors stage_failed
   ${Else}
-    Delete "$INSTDIR\portable.flag"
-    Delete "$DESKTOP\枝间 Rust XMind.lnk"
-    Delete "$DESKTOP\RustXmind.lnk"
-    Delete "$SMPROGRAMS\枝间 Rust XMind\枝间 Rust XMind.lnk"
-    Delete "$SMPROGRAMS\枝间 Rust XMind\卸载.lnk"
-    RMDir "$SMPROGRAMS\枝间 Rust XMind"
-    CreateDirectory "$SMPROGRAMS\RustXmind"
-    CreateShortcut "$SMPROGRAMS\RustXmind\RustXmind.lnk" "$INSTDIR\rust-xmind.exe"
-    CreateShortcut "$SMPROGRAMS\RustXmind\卸载.lnk" "$INSTDIR\Uninstall.exe"
-    WriteRegStr HKCU "Software\RustXMind" "InstallDir" "$INSTDIR"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "DisplayName" "RustXmind"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "DisplayVersion" "${APP_VERSION}"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "Publisher" "RustXmind"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "DisplayIcon" "$INSTDIR\rust-xmind.exe"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "InstallLocation" "$INSTDIR"
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "QuietUninstallString" '$\"$INSTDIR\Uninstall.exe$\" /S'
-    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "NoModify" 1
-    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "NoRepair" 1
-    WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind" "EstimatedSize" 5900
+    SetOutPath "$INSTDIR"
+    CreateShortcut "${STAGE}\@menu.lnk" "$INSTDIR\rust-xmind.exe"
+    CreateShortcut "${STAGE}\@uninstall.lnk" "$INSTDIR\Uninstall.exe"
+    IfErrors stage_failed
   ${EndIf}
+  Goto staged
+ stage_failed:
+  SetErrorLevel 2
+  Abort
+ staged:
 SectionEnd
+
 Section /o "创建桌面快捷方式" SEC_DESKTOP
-  ${If} $Portable != "1"
-    CreateShortcut "$DESKTOP\RustXmind.lnk" "$INSTDIR\rust-xmind.exe"
-  ${EndIf}
+  StrCmp $CleanupOnly 1 link_done
+  StrCmp $Portable 1 link_done
+  IfFileExists "${STAGE}\rust-xmind.exe" 0 link_failed
+  ClearErrors
+  CreateShortcut "${STAGE}\@desktop.lnk" "$INSTDIR\rust-xmind.exe"
+  IfErrors link_failed
+  StrCpy $Mode "desktop"
+  Goto link_done
+ link_failed:
+  SetErrorLevel 2
+  Abort
+ link_done:
 SectionEnd
+
+Section "-Commit installation"
+  StrCpy $Operation "install"
+  StrCmp $CleanupOnly 1 0 +2
+  StrCpy $Operation "cleanup"
+  !insertmacro RunTransaction $Operation
+SectionEnd
+
 Function .onInit
   SetRegView 64
   SetShellVarContext current
@@ -96,7 +163,14 @@ Function .onInit
     Abort
   ${EndIf}
   StrCpy $Portable "0"
+  StrCpy $CleanupOnly 0
+  StrCpy $Mode "normal"
   ${GetParameters} $Params
+  ClearErrors
+  ${GetOptions} $Params "/CLEANUP" $0
+  ${IfNot} ${Errors}
+    StrCpy $CleanupOnly 1
+  ${EndIf}
   ClearErrors
   ${GetOptions} $Params "/PORTABLE" $0
   ${IfNot} ${Errors}
@@ -113,29 +187,6 @@ Function un.onInit
   SetShellVarContext current
 FunctionEnd
 Section "Uninstall"
- retry_delete:
-  ClearErrors
-  Delete "$INSTDIR\rust-xmind.exe"
-  IfErrors 0 delete_rest
-  IfSilent abort_uninstall
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请先关闭 RustXmind，然后重试卸载。" IDRETRY retry_delete
- abort_uninstall:
-  SetErrorLevel 1
-  Abort
- delete_rest:
-  IfFileExists "$INSTDIR\portable.flag" skip_registration 0
-  ReadRegStr $0 HKCU "Software\RustXMind" "InstallDir"
-  StrCmp $0 "$INSTDIR" 0 skip_registration
-  Delete "$DESKTOP\RustXmind.lnk"
-  Delete "$SMPROGRAMS\RustXmind\RustXmind.lnk"
-  Delete "$SMPROGRAMS\RustXmind\卸载.lnk"
-  RMDir "$SMPROGRAMS\RustXmind"
-  DeleteRegKey HKCU "Software\RustXMind"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\RustXMind"
- skip_registration:
-  Delete "$INSTDIR\README.md"
-  Delete "$INSTDIR\portable.flag"
-  Delete "$INSTDIR\Uninstall.exe"
-  ; Non-recursive: preserve user maps, images, and any unknown files.
-  RMDir "$INSTDIR"
+  StrCpy $Mode "auto"
+  !insertmacro RunTransaction remove
 SectionEnd

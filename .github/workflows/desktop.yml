@@ -7,6 +7,9 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
+
   windows:
     runs-on: windows-latest
     steps:
@@ -17,7 +20,34 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: RustXmind-Windows-x64
-          path: target/release/rust-xmind.exe
+          path: |
+            target/release/rust-xmind.exe
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+            THIRD_PARTY_LICENSES.txt
+            vendor/PATCHES.md
+          if-no-files-found: error
+
+      - name: Build and test Windows packages
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --format-version 1 --locked --no-deps | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME.StartsWith("v") -and $env:GITHUB_REF_NAME -cne "v$version") { throw 'Tag and Cargo version differ' }
+          $nsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (!(Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install NSIS' }
+          }
+          ./scripts/build_installer.ps1 -NsisPath $nsis -OutputDirectory "$PWD/release"
+          ./scripts/build_portable.ps1 -OutputDirectory "$PWD/release"
+          python tests/release.py --packages release --nsis "$nsis"
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: windows-release
+          path: |
+            release/*.exe
+            release/*.zip
           if-no-files-found: error
 
   macos:
@@ -32,6 +62,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --no-run --target x86_64-apple-darwin
       - run: bash scripts/build_macos.sh universal
+      - run: python3 tests/release.py --resources dist/macos/universal/RustXmind.app/Contents/Resources
       - name: Check startup and render the demo
         timeout-minutes: 2
         run: |
@@ -47,3 +78,32 @@ jobs:
             dist/macos/*/*.dmg
             dist/macos/*/*.sha256
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [quality, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: RustXmind-macOS
+          path: mac
+      - name: Assemble draft and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp mac/universal/*-universal.dmg assets/
+          cd assets
+          sha256sum *.exe *.zip *.dmg > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "RustXmind $GITHUB_REF_NAME" --generate-notes \
+            --notes "Unsigned Windows builds. Experimental macOS DMG, ad hoc signed and unnotarized." \
+            *.exe *.zip *.dmg SHA256SUMS.txt

@@ -2,6 +2,11 @@
 name = "rust-xmind"
 version = "0.2.0"
 edition = "2021"
+description = "Offline desktop mind map editor for classic XMind 8 documents"
+license = "MIT"
+readme = "README.md"
+keywords = ["mindmap", "xmind", "editor", "egui", "offline"]
+categories = ["gui", "visualization"]
 default-run = "rust-xmind"
 
 [dependencies]

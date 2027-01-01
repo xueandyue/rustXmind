@@ -13,7 +13,9 @@ $checksumName = "$installerName.sha256"
 $parent = Split-Path -Parent $root
 $installer = Join-Path $parent $installerName
 $checksum = Join-Path $parent $checksumName
+$record = Join-Path $root 'dist\release.sha256'
 $requiredFiles = @(
+    $record
     (Join-Path $root 'dist\rust-xmind.exe')
     $installer
     $checksum
@@ -41,52 +43,108 @@ New-Item -ItemType Directory -Force -Path $outputDirectory | Out-Null
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$excludedPaths = @(
-    'docs/verify-files.local.tsv'
-    'docs/真实文件测试.tsv'
-    'docs/界面预览.local.png'
-)
-$archiveStream = $null
-$archive = $null
+# Works in a reviewed source archive without a Git checkout.
+$files = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'source-files.txt') -Encoding UTF8
+if (!$files -or $files -notcontains 'Cargo.toml') { throw 'Incomplete source manifest.' }
+$files += 'dist/rust-xmind.exe'
+$seen = @{}
+foreach ($relative in $files) {
+    if ($relative -match '(^|/)(\.{1,2}|)(/|$)|[:\\*?]' -or $seen.ContainsKey($relative)) {
+        throw "Invalid or duplicate archive path: $relative"
+    }
+    $seen[$relative] = $true
+    $source = $root
+    foreach ($part in $relative.Split('/')) {
+        $source = Join-Path $source $part
+        if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing linked source path: $relative"
+        }
+    }
+    if (![IO.File]::Exists($source)) { throw "Missing project file: $relative" }
+}
+# Pin the exact reviewed bytes and compare every entry after closing the ZIP.
+$expected = @{}
+foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'public-assets.sha256') -Encoding UTF8) {
+    if ($line -notmatch '^([0-9a-f]{64})  (.+)$' -or $expected.ContainsKey($Matches[2])) {
+        throw 'Invalid or duplicate public asset digest.'
+    }
+    $expected[$Matches[2]] = $Matches[1]
+}
+
+$hashes = @{}
+function Add-VerifiedEntry([string]$path, [string]$name, [string]$digest) {
+    $inputFile = [IO.File]::OpenRead($path)
+    try {
+        $actual = (Get-FileHash -InputStream $inputFile -Algorithm SHA256).Hash
+        if ($digest -and $actual -ne $digest) {
+            if ($name -eq $installerName) { throw "SHA-256 mismatch: $name" }
+            throw "Unreviewed public asset: $name"
+        }
+        $hashes.Add($name, $actual)
+        $inputFile.Position = 0
+        $entry = $archive.CreateEntry($name).Open()
+        try { $inputFile.CopyTo($entry) } finally { $entry.Dispose() }
+    } finally {
+        $inputFile.Dispose()
+    }
+}
+
+$temp = "$OutputPath.$([guid]::NewGuid()).tmp"
 try {
-    $archiveStream = [System.IO.File]::Open($OutputPath, 'Create', 'ReadWrite', 'None')
-    $archive = New-Object System.IO.Compression.ZipArchive(
-        $archiveStream,
-        [System.IO.Compression.ZipArchiveMode]::Create,
-        $false
-    )
-
-    foreach ($name in @('Cargo.toml', 'Cargo.lock', 'README.md', '.gitignore', 'build.rs')) {
-        $source = Join-Path $root $name
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            throw ('Missing project file: ' + $source)
+    $archive = [IO.Compression.ZipFile]::Open($temp, 'Create')
+    try {
+        foreach ($relative in $files) {
+            $digest = ''
+            if ($relative -match '^(docs/screenshots/|examples/)' -and $relative -ne 'examples/generate.rs') {
+                $digest = $expected[$relative]
+                if (!$digest) { throw "Unreviewed public asset: $relative" }
+                $expected.Remove($relative)
+            }
+            Add-VerifiedEntry (Join-Path $root $relative) "rustXmind/$relative" $digest
         }
-        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-            $archive, $source, "rustXmind/$name", [System.IO.Compression.CompressionLevel]::Optimal
-        ) | Out-Null
+        if ($expected.Count) { throw 'Public asset list differs from source manifest.' }
+
+        $bytes = [IO.File]::ReadAllBytes($checksum)
+        $line = [Text.Encoding]::ASCII.GetString($bytes)
+        if ($line -cnotmatch '\A([0-9a-fA-F]{64})  ([^\r\n]+)(?:\r?\n)?\z' -or $Matches[2] -cne $installerName) {
+            throw "Invalid installer checksum file: $checksumName"
+        }
+        Add-VerifiedEntry $installer $installerName $Matches[1]
+        $pair = "$($hashes['rustXmind/dist/rust-xmind.exe']) $($hashes[$installerName])"
+        if ([IO.File]::ReadAllText($record).TrimEnd([char[]]"`r`n") -ne $pair) {
+            throw 'Application and installer do not match the same build. Run scripts/build_installer.ps1 again.'
+        }
+        $entry = $archive.CreateEntry($checksumName).Open()
+        try { $entry.Write($bytes, 0, $bytes.Length) } finally { $entry.Dispose() }
+        $memory = [IO.MemoryStream]::new($bytes)
+        try { $hashes.Add($checksumName, (Get-FileHash -InputStream $memory -Algorithm SHA256).Hash) }
+        finally { $memory.Dispose() }
+    } finally {
+        $archive.Dispose()
     }
 
-    foreach ($folder in @('.github', 'src', 'tests', 'scripts', 'docs', 'installer', 'dist', 'assets', 'vendor')) {
-        $folderPath = Join-Path $root $folder
-        if (-not (Test-Path -LiteralPath $folderPath -PathType Container)) { continue }
-        foreach ($file in Get-ChildItem -LiteralPath $folderPath -File -Recurse -Force) {
-            $relative = $file.FullName.Substring($rootPrefix.Length).Replace([char]92, [char]47)
-            if ($excludedPaths -contains $relative) { continue }
-            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $archive, $file.FullName, "rustXmind/$relative", [System.IO.Compression.CompressionLevel]::Optimal
-            ) | Out-Null
+    $archive = [IO.Compression.ZipFile]::OpenRead($temp)
+    try {
+        foreach ($item in $archive.Entries) {
+            $stream = $item.Open()
+            try {
+                if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne $hashes[$item.FullName]) {
+                    throw "Invalid packaged file: $($item.FullName)"
+                }
+                $hashes.Remove($item.FullName)
+            } finally { $stream.Dispose() }
         }
-    }
+        if ($hashes.Count) { throw 'Incomplete package.' }
+    } finally { $archive.Dispose() }
 
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-        $archive, $installer, $installerName, [System.IO.Compression.CompressionLevel]::Optimal
-    ) | Out-Null
-    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-        $archive, $checksum, $checksumName, [System.IO.Compression.CompressionLevel]::Optimal
-    ) | Out-Null
+    if ([IO.File]::Exists($OutputPath)) {
+        [IO.File]::Replace($temp, $OutputPath, "$temp.bak")
+        [IO.File]::Delete("$temp.bak")
+    } else {
+        [IO.File]::Move($temp, $OutputPath)
+    }
 } finally {
-    if ($archive) { $archive.Dispose() }
-    if ($archiveStream) { $archiveStream.Dispose() }
+    [IO.File]::Delete($temp)
 }
 
 Write-Output ('Package created: ' + $OutputPath)
