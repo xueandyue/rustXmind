@@ -17,7 +17,7 @@ zip = { version = "=7.2.0", default-features = false, features = ["deflate-flate
 xml-rs = "=0.8.28"
 anyhow = "=1.0.104"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
-ab_glyph = "=0.2.32"
+ab_glyph = "=0.2.33"
 percent-encoding = "=2.3.2"
 same-file = "=1.0.6"
 tempfile = "=3.27.0"
