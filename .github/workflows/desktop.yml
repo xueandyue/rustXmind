@@ -17,7 +17,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked --bin rust-xmind
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: RustXmind-Windows-x64
           path: |
@@ -41,7 +41,7 @@ jobs:
           ./scripts/build_installer.ps1 -NsisPath $nsis -OutputDirectory "$PWD/release"
           ./scripts/build_portable.ps1 -OutputDirectory "$PWD/release"
           python tests/release.py --packages release --nsis "$nsis"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: windows-release
@@ -71,7 +71,7 @@ jobs:
           test -s "$RUNNER_TEMP/preview.png"
       - run: bash scripts/build_macos.sh arm64
       - run: bash scripts/build_macos.sh x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: RustXmind-macOS
           path: |
